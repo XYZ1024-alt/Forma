@@ -2,6 +2,7 @@
 
 mod app;
 mod conversion;
+mod embedded;
 mod formats;
 
 use anyhow::{Context as _, Result};

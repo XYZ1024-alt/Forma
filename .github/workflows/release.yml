@@ -1,0 +1,63 @@
+name: release
+
+# Manual release: run from the Actions tab ("Run workflow"). The version is
+# read from Cargo.toml and used as the release tag, so no manual tagging is
+# needed. The draft release must be published from the Releases page.
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Respects rust-toolchain.toml (1.95.0) when no toolchain input is given.
+      - uses: dtolnay/rust-toolchain@v1
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Read version from Cargo.toml
+        shell: pwsh
+        run: |
+          $version = (Select-String -LiteralPath 'Cargo.toml' -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          "FORMA_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
+
+      - name: Download FFmpeg essentials build
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip' -OutFile 'ffmpeg-release-essentials.zip'
+          Expand-Archive -LiteralPath 'ffmpeg-release-essentials.zip' -DestinationPath 'ffmpeg-essentials'
+          $ffmpeg = Get-ChildItem -Path 'ffmpeg-essentials' -Recurse -Filter 'ffmpeg.exe' | Select-Object -First 1
+          New-Item -ItemType Directory -Path 'dist\ffmpeg' -Force | Out-Null
+          Copy-Item -LiteralPath $ffmpeg.FullName -Destination 'dist\ffmpeg\ffmpeg.exe'
+
+      - name: Test
+        shell: pwsh
+        env:
+          FORMA_FFMPEG_PATH: dist\ffmpeg\ffmpeg.exe
+        run: cargo test --bin forma
+
+      - name: Package portable zip and checksum
+        shell: pwsh
+        run: ./scripts/package-windows.ps1 -FfmpegPath 'dist\ffmpeg\ffmpeg.exe' -FfmpegNoticePath 'licenses\FFmpeg-LICENSE.txt'
+
+      - name: Publish draft release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ env.FORMA_VERSION }}
+          name: v${{ env.FORMA_VERSION }}
+          draft: true
+          body: |
+            Portable Windows build of Forma v${{ env.FORMA_VERSION }}.
+
+            - Windows 10/11 x64
+            - Single Forma.exe, no installation required
+            - FFmpeg (GPL, gyan.dev essentials build) is embedded and extracted
+              to `%LOCALAPPDATA%\Forma\bin` on first use
+            - Review the draft, then click "Publish release"
+          files: |
+            dist/Forma-windows-x86_64-v${{ env.FORMA_VERSION }}.zip
+            dist/Forma-windows-x86_64-v${{ env.FORMA_VERSION }}.zip.sha256

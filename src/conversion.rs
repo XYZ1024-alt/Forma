@@ -19,7 +19,10 @@ use ffmpeg_sidecar::{
     ffmpeg_time_duration::FfmpegTimeDuration,
 };
 
-use crate::formats::{MediaKind, OutputFormat, publish_output, temporary_output_path};
+use crate::{
+    embedded,
+    formats::{MediaKind, OutputFormat, publish_output, temporary_output_path},
+};
 
 #[derive(Debug, Clone)]
 pub struct ConversionRequest {
@@ -167,7 +170,20 @@ fn run_worker(
         }
     };
 
-    let mut command = FfmpegCommand::new();
+    let ffmpeg_path = match embedded::ffmpeg_path() {
+        Ok(path) => path,
+        Err(error) => {
+            remove_temporary_file(&temporary_path);
+            send_event(
+                &event_tx,
+                &repaint,
+                ConversionEvent::Failed(ConversionFailure::Other(format!("{error:#}"))),
+            );
+            return;
+        }
+    };
+
+    let mut command = FfmpegCommand::new_with_path(ffmpeg_path);
     command
         .arg("-hide_banner")
         .arg("-stats")

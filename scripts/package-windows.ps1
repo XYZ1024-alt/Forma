@@ -113,6 +113,7 @@ Assert-Ffmpeg -Executable $ResolvedFfmpegPath
 
 Push-Location $RepositoryRoot
 try {
+    $env:FORMA_FFMPEG_PATH = $ResolvedFfmpegPath
     & cargo build --release --target $Target --bin forma
     Assert-CommandSucceeded -ExitCode $LASTEXITCODE -Description "Forma release build"
 }
@@ -125,6 +126,12 @@ if (-not (Test-Path -LiteralPath $BuiltExecutable -PathType Leaf)) {
     throw "Release build did not produce the expected executable: $BuiltExecutable"
 }
 
+$EmbeddedFfmpegSize = (Get-Item -LiteralPath $ResolvedFfmpegPath).Length
+$BuiltExecutableSize = (Get-Item -LiteralPath $BuiltExecutable).Length
+if ($BuiltExecutableSize -le $EmbeddedFfmpegSize) {
+    throw "Release build does not embed the FFmpeg binary (Forma.exe is $BuiltExecutableSize bytes, expected more than $EmbeddedFfmpegSize). Was FORMA_FFMPEG_PATH set for the build?"
+}
+
 $PackageDirectory = Join-Path $RepositoryRoot "dist\$PackageName"
 $PackageLicenseDirectory = Join-Path $PackageDirectory "licenses"
 if (Test-Path -LiteralPath $PackageDirectory) {
@@ -133,7 +140,6 @@ if (Test-Path -LiteralPath $PackageDirectory) {
 
 $null = New-Item -ItemType Directory -Path $PackageLicenseDirectory -Force
 Copy-Item -LiteralPath $BuiltExecutable -Destination (Join-Path $PackageDirectory "Forma.exe")
-Copy-Item -LiteralPath $ResolvedFfmpegPath -Destination (Join-Path $PackageDirectory "ffmpeg.exe")
 Copy-Item -LiteralPath $NotoLicensePath -Destination (Join-Path $PackageLicenseDirectory "Noto-OFL.txt")
 Copy-Item `
     -LiteralPath $ResolvedFfmpegNoticePath `
@@ -141,7 +147,6 @@ Copy-Item `
 
 $ExpectedFiles = @(
     (Join-Path $PackageDirectory "Forma.exe"),
-    (Join-Path $PackageDirectory "ffmpeg.exe"),
     (Join-Path $PackageLicenseDirectory "Noto-OFL.txt"),
     (Join-Path $PackageLicenseDirectory "FFmpeg-LICENSE.txt")
 )
@@ -156,6 +161,38 @@ foreach ($file in $ExpectedFiles) {
     }
 }
 
-Assert-Ffmpeg -Executable (Join-Path $PackageDirectory "ffmpeg.exe")
+$CargoTomlPath = Join-Path $RepositoryRoot "Cargo.toml"
+$VersionMatch = Select-String -LiteralPath $CargoTomlPath -Pattern '^version\s*=\s*"([^"]+)"' |
+    Select-Object -First 1
+if ($null -eq $VersionMatch) {
+    throw "Could not parse a version from Cargo.toml: $CargoTomlPath"
+}
+$CargoVersion = $VersionMatch.Matches[0].Groups[1].Value
+
+$ZipPath = Join-Path $RepositoryRoot "dist\$PackageName-v$CargoVersion.zip"
+if (Test-Path -LiteralPath $ZipPath) {
+    Remove-Item -LiteralPath $ZipPath -Force
+}
+
+# .NET APIs instead of Compress-Archive/Get-FileHash so the script works on
+# any PowerShell with .NET 4.5+ (both cmdlets are missing on older hosts).
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+[System.IO.Compression.ZipFile]::CreateFromDirectory($PackageDirectory, $ZipPath)
+
+$ZipStream = [System.IO.File]::OpenRead($ZipPath)
+try {
+    $ZipHash = [System.BitConverter]::ToString(
+        [System.Security.Cryptography.SHA256]::Create().ComputeHash($ZipStream)
+    ).Replace('-', '').ToLowerInvariant()
+}
+finally {
+    $ZipStream.Dispose()
+}
+
+$ZipFileName = [System.IO.Path]::GetFileName($ZipPath)
+$ChecksumPath = "$ZipPath.sha256"
+Set-Content -LiteralPath $ChecksumPath -Value "$ZipHash  $ZipFileName" -Encoding Ascii
 
 Write-Host "Created portable package: $PackageDirectory"
+Write-Host "Created release archive:  $ZipPath"
+Write-Host "SHA-256:                  $ZipHash"
