@@ -1,0 +1,32 @@
+[package]
+name = "forma"
+version = "0.1.0"
+edition = "2024"
+autobins = false
+
+[[bin]]
+name = "forma"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "=1.0.104"
+eframe = { version = "=0.36.1", default-features = false, features = ["glow", "accesskit"] }
+ffmpeg-sidecar = { version = "=2.5.2", default-features = false }
+open = { version = "=5.4.1", features = ["shellexecute-on-windows"] }
+rfd = { version = "=0.17.2", default-features = false }
+tray-icon = { version = "=0.24.2", default-features = false }
+winit = { version = "=0.30.13", default-features = false, features = ["rwh_06"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
+opt-level = "z"
