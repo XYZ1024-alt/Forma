@@ -15,13 +15,20 @@ fn main() {
         return;
     };
 
-    let source = PathBuf::from(configured);
+    let mut source = PathBuf::from(configured);
     if !source.is_file() {
         eprintln!(
             "FORMA_FFMPEG_PATH is set but the file does not exist: {}",
             source.display()
         );
         exit(1);
+    }
+    // `include_bytes!` resolves relative paths against the *source file's*
+    // directory, so the emitted path must always be absolute.
+    if source.is_relative() {
+        source = env::current_dir()
+            .expect("failed to get the current directory")
+            .join(source);
     }
 
     let bytes = fs::read(&source).expect("failed to read the configured FFmpeg binary");
