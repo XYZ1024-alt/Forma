@@ -25,12 +25,19 @@ jobs:
           $version = (Select-String -LiteralPath 'Cargo.toml' -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
           "FORMA_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
 
-      - name: Download FFmpeg essentials build
+      - name: Download pinned FFmpeg 9.0 essentials build
         shell: pwsh
         run: |
-          Invoke-WebRequest -Uri 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip' -OutFile 'ffmpeg-release-essentials.zip'
-          Expand-Archive -LiteralPath 'ffmpeg-release-essentials.zip' -DestinationPath 'ffmpeg-essentials'
+          # Immutable GitHub release asset; hash verified so a replaced or
+          # tampered file fails the build instead of shipping silently.
+          Invoke-WebRequest -Uri 'https://github.com/GyanD/codexffmpeg/releases/download/9.0/ffmpeg-9.0-essentials_build.zip' -OutFile 'ffmpeg-9.0-essentials_build.zip'
+          Expand-Archive -LiteralPath 'ffmpeg-9.0-essentials_build.zip' -DestinationPath 'ffmpeg-essentials'
           $ffmpeg = Get-ChildItem -Path 'ffmpeg-essentials' -Recurse -Filter 'ffmpeg.exe' | Select-Object -First 1
+          $actual = (Get-FileHash -LiteralPath $ffmpeg.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          $expected = '227af0691433b703ffc5725e47f7d06eefc34b4a72e7870e73d30e2cda483ecf'
+          if ($actual -ne $expected) {
+            throw "FFmpeg 9.0 hash mismatch: expected $expected, got $actual"
+          }
           New-Item -ItemType Directory -Path 'dist\ffmpeg' -Force | Out-Null
           Copy-Item -LiteralPath $ffmpeg.FullName -Destination 'dist\ffmpeg\ffmpeg.exe'
 
