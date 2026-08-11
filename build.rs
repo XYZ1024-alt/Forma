@@ -7,9 +7,11 @@ use std::{env, fs, path::PathBuf, process::exit};
 
 fn main() {
     println!("cargo:rerun-if-env-changed=FORMA_FFMPEG_PATH");
+    println!("cargo:rerun-if-changed=Cargo.toml");
 
     let Some(configured) = env::var_os("FORMA_FFMPEG_PATH") else {
         emit_empty();
+        write_version_resource();
         return;
     };
 
@@ -28,6 +30,62 @@ fn main() {
     let digest = sha256_hex(&bytes);
     emit_path(source);
     println!("cargo:rustc-env=FORMA_FFMPEG_SHA256={digest}");
+
+    write_version_resource();
+}
+
+/// Embeds Windows file-version metadata so Explorer's Properties dialog
+/// reports the same version as Cargo.toml.
+fn write_version_resource() {
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+
+    let version = env::var("CARGO_PKG_VERSION").expect("CARGO_PKG_VERSION is set by cargo");
+    let mut segments = version.split('.');
+    let major = segments.next().unwrap_or("0");
+    let minor = segments.next().unwrap_or("0");
+    let patch = segments.next().unwrap_or("0");
+
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR is set by cargo"));
+    let rc_path = out_dir.join("forma-version.rc");
+    let rc = format!(
+        r#"#include <winres.h>
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION {major},{minor},{patch},0
+PRODUCTVERSION {major},{minor},{patch},0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS 0x40004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", "Forma contributors"
+            VALUE "FileDescription", "Forma media converter"
+            VALUE "FileVersion", "{version}"
+            VALUE "InternalName", "forma"
+            VALUE "OriginalFilename", "Forma.exe"
+            VALUE "ProductName", "Forma"
+            VALUE "ProductVersion", "{version}"
+            VALUE "LegalCopyright", "Copyright (c) 2026 Forma contributors"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END
+"#
+    );
+    fs::write(&rc_path, rc).expect("failed to write the Windows version resource");
+    embed_resource::compile(&rc_path, embed_resource::NONE)
+        .manifest_optional()
+        .expect("failed to compile the Windows version resource");
 }
 
 /// Configures the build so `include_bytes!` resolves to an existing empty

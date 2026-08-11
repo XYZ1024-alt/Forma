@@ -534,7 +534,15 @@ impl FormaApp {
 
     fn render_header(&mut self, ui: &mut egui::Ui, strings: Strings) {
         ui.horizontal(|ui| {
-            ui.heading("Forma");
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.heading("Forma");
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                        .weak()
+                        .size(11.0),
+                );
+            });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
                     .button(egui::RichText::new(strings.close_window).size(16.0))
