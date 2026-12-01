@@ -372,22 +372,30 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ffmpeg_version="$(python3 -c 'import json; print(json.load(open("release-artifacts/manifest.json"))["ffmpeg_version"])')"
+          find release-artifacts -maxdepth 4 -type f
+          manifest_file="$(find release-artifacts -name manifest.json -type f | head -n 1)"
+          if [ -z "$manifest_file" ]; then
+            echo "ERROR: manifest.json not found under release-artifacts" >&2
+            exit 1
+          fi
+          ffmpeg_version="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["ffmpeg_version"])' "$manifest_file")"
           tag="${{ inputs.tag }}"
           if [ -z "$tag" ]; then
             tag="ffmpeg-libs-${ffmpeg_version}"
           fi
           echo "ffmpeg_version=${ffmpeg_version}" >> "$GITHUB_OUTPUT"
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
-          ls -lh release-artifacts
+          ls -lh release-artifacts/Forma-ffmpeg-libs-*
 
       - name: Create or update GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.release_meta.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           name: FFmpeg ${{ steps.release_meta.outputs.ffmpeg_version }} Trimmed Static Libs
           draft: false
           prerelease: false
+          fail_on_unmatched_files: true
           body: |
             Prebuilt trimmed FFmpeg ${{ steps.release_meta.outputs.ffmpeg_version }} LTS static library dev bundles for Forma.
 
