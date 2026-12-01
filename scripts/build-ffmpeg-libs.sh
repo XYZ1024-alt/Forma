@@ -38,27 +38,34 @@ readonly FFMPEG_URLS=(
 
 readonly ZLIB_VERSION="1.3.2"
 readonly ZLIB_URLS=(
+  "https://github.com/madler/zlib/archive/refs/tags/v${ZLIB_VERSION}.tar.gz"
   "https://github.com/madler/zlib/releases/download/v${ZLIB_VERSION}/zlib-${ZLIB_VERSION}.tar.xz"
 )
 
 readonly OGG_VERSION="1.3.6"
 readonly OGG_URLS=(
   "https://downloads.xiph.org/releases/ogg/libogg-${OGG_VERSION}.tar.xz"
+  "https://github.com/xiph/ogg/releases/download/v${OGG_VERSION}/libogg-${OGG_VERSION}.tar.xz"
+  "https://github.com/xiph/ogg/archive/refs/tags/v${OGG_VERSION}.tar.gz"
 )
 
 readonly VORBIS_VERSION="1.3.7"
 readonly VORBIS_URLS=(
   "https://downloads.xiph.org/releases/vorbis/libvorbis-${VORBIS_VERSION}.tar.xz"
+  "https://github.com/xiph/vorbis/releases/download/v${VORBIS_VERSION}/libvorbis-${VORBIS_VERSION}.tar.xz"
+  "https://github.com/xiph/vorbis/archive/refs/tags/v${VORBIS_VERSION}.tar.gz"
 )
 
 readonly OPUS_VERSION="1.5.2"
 readonly OPUS_URLS=(
   "https://downloads.xiph.org/releases/opus/opus-${OPUS_VERSION}.tar.gz"
+  "https://github.com/xiph/opus/releases/download/v${OPUS_VERSION}/opus-${OPUS_VERSION}.tar.gz"
 )
 
 readonly WEBP_VERSION="1.6.0"
 readonly WEBP_URLS=(
   "https://storage.googleapis.com/downloads.webmproject.org/releases/webp/libwebp-${WEBP_VERSION}.tar.gz"
+  "https://github.com/webmproject/libwebp/archive/refs/tags/v${WEBP_VERSION}.tar.gz"
 )
 
 readonly LAME_VERSION="3.100"
@@ -85,6 +92,7 @@ readonly VPX_URLS=(
 readonly DAV1D_VERSION="1.5.5"
 readonly DAV1D_URLS=(
   "https://downloads.videolan.org/pub/videolan/dav1d/${DAV1D_VERSION}/dav1d-${DAV1D_VERSION}.tar.xz"
+  "https://github.com/videolan/dav1d/archive/refs/tags/${DAV1D_VERSION}.tar.gz"
 )
 
 # -----------------------------------------------------------------------------
@@ -588,7 +596,7 @@ set -f
 filtered=()
 for tok in \$normalized; do
   case "\$tok" in
-    -lm|-lpthread|-ldl) continue ;;
+    -lm|-lpthread|-pthread|-ldl) continue ;;
     *) filtered+=("\$tok") ;;
   esac
 done
@@ -654,18 +662,25 @@ download_archive() {
     rm -f "$cached"
 
     tmpfile="${cached}.tmp.$$"
-    log "Downloading ${name} from ${url}"
-    if curl -fsSL --retry 4 --retry-delay 3 --connect-timeout 30 -o "$tmpfile" "$url"; then
-      if [[ -s "$tmpfile" ]] && ! is_html_file "$tmpfile"; then
-        mv -f "$tmpfile" "$cached"
-        printf '%s' "$cached"
-        return 0
+    local attempt
+    for attempt in 1 2 3; do
+      log "Downloading ${name} from ${url} (attempt ${attempt}/3)"
+      if curl -fsSL --retry 3 --retry-delay 3 --connect-timeout 30 -o "$tmpfile" "$url"; then
+        if [[ -s "$tmpfile" ]] && ! is_html_file "$tmpfile"; then
+          mv -f "$tmpfile" "$cached"
+          printf '%s' "$cached"
+          return 0
+        fi
+        log "WARNING: Downloaded response from ${url} appears empty or HTML"
+      else
+        log "WARNING: Failed to download ${url} (attempt ${attempt}/3)"
       fi
-      log "WARNING: Downloaded response from ${url} appears empty or HTML; trying next mirror"
-    else
-      log "WARNING: Failed to download ${url}; trying next mirror"
-    fi
-    rm -f "$tmpfile"
+      rm -f "$tmpfile"
+      if [[ "$attempt" -lt 3 ]]; then
+        sleep 3
+      fi
+    done
+    log "WARNING: Exhausted attempts for ${url}; trying next mirror"
   done
 
   return 1
@@ -702,8 +717,8 @@ sanitize_pc_file() {
     sed -E \
       -e 's#\\#/#g' \
       -e "s#^prefix=.*#prefix=${PREFIX_NATIVE}#" \
-      -e 's/(^|[[:space:]])-l(m|pthread|dl)([[:space:]]|$)/\1\3/g' \
-      -e 's/(^|[[:space:]])-l(m|pthread|dl)([[:space:]]|$)/\1\3/g' \
+      -e 's/(^|[[:space:]])(-l(m|pthread|dl)|-pthread)([[:space:]]|$)/\1\4/g' \
+      -e 's/(^|[[:space:]])(-l(m|pthread|dl)|-pthread)([[:space:]]|$)/\1\4/g' \
       "$pc" >"$tmp"
   else
     sed -E \

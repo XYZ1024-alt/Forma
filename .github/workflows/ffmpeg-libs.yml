@@ -75,10 +75,35 @@ jobs:
           Set-StrictMode -Version Latest
           $ErrorActionPreference = 'Stop'
 
-          choco install nasm --no-progress --yes
-          if (Test-Path 'C:\Program Files\NASM') {
-            'C:\Program Files\NASM' | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
-            $env:PATH = "C:\Program Files\NASM;$env:PATH"
+          # Pin NASM 2.16.03 (NASM 3.0x introduces stricter operand checks that break
+          # x264 / dav1d / FFmpeg 7.1 assembly). Fall back to Chocolatey only if unreachable.
+          $nasmVersion = '2.16.03'
+          $nasmZip = Join-Path $env:RUNNER_TEMP "nasm-$nasmVersion-win64.zip"
+          $nasmRoot = Join-Path $env:RUNNER_TEMP "nasm-$nasmVersion"
+          $nasmDir = $null
+          try {
+            $nasmUrl = "https://www.nasm.us/pub/nasm/releasebuilds/$nasmVersion/win64/nasm-$nasmVersion-win64.zip"
+            Write-Host "Downloading pinned NASM $nasmVersion from $nasmUrl"
+            Invoke-WebRequest -Uri $nasmUrl -OutFile $nasmZip -UseBasicParsing -ErrorAction Stop
+            Expand-Archive -Path $nasmZip -DestinationPath $nasmRoot -Force
+            $nasmExe = Get-ChildItem -Path $nasmRoot -Filter 'nasm.exe' -Recurse | Select-Object -First 1
+            if ($nasmExe) {
+              $nasmDir = $nasmExe.DirectoryName
+            }
+          } catch {
+            Write-Warning "Failed to download NASM $nasmVersion from nasm.us: $($_.Exception.Message); falling back to Chocolatey."
+          }
+
+          if (-not $nasmDir) {
+            choco install nasm --no-progress --yes
+            if (Test-Path 'C:\Program Files\NASM') {
+              $nasmDir = 'C:\Program Files\NASM'
+            }
+          }
+
+          if ($nasmDir) {
+            $nasmDir | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+            $env:PATH = "$nasmDir;$env:PATH"
           }
 
           python -m pip install --upgrade pip meson ninja
