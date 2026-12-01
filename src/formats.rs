@@ -97,10 +97,280 @@ pub const QUALITY_PRESETS: &[QualityPreset] = &[
     QualityPreset::Compact,
 ];
 
+pub const MIN_CUSTOM_QUALITY: u8 = 10;
+pub const MAX_CUSTOM_QUALITY: u8 = 100;
+pub const DEFAULT_CUSTOM_QUALITY: u8 = 80;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum QualitySetting {
+    Preset(QualityPreset),
+    Custom(u8),
+}
+
+impl Default for QualitySetting {
+    fn default() -> Self {
+        Self::Preset(QualityPreset::Standard)
+    }
+}
+
+impl QualitySetting {
+    pub fn custom(percent: u8) -> Self {
+        Self::Custom(percent.clamp(MIN_CUSTOM_QUALITY, MAX_CUSTOM_QUALITY))
+    }
+
+    #[allow(dead_code)]
+    pub const fn preset(self) -> Option<QualityPreset> {
+        match self {
+            Self::Preset(preset) => Some(preset),
+            Self::Custom(_) => None,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub const fn custom_percent(self) -> Option<u8> {
+        match self {
+            Self::Preset(_) => None,
+            Self::Custom(percent) => Some(percent),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ImageScalePreset {
+    #[default]
+    Original,
+    P75,
+    P50,
+    P25,
+}
+
+pub const IMAGE_SCALE_PRESETS: &[ImageScalePreset] = &[
+    ImageScalePreset::Original,
+    ImageScalePreset::P75,
+    ImageScalePreset::P50,
+    ImageScalePreset::P25,
+];
+
+impl ImageScalePreset {
+    pub const fn percent(self) -> Option<u8> {
+        match self {
+            Self::Original => None,
+            Self::P75 => Some(75),
+            Self::P50 => Some(50),
+            Self::P25 => Some(25),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum VideoResolutionPreset {
+    #[default]
+    Original,
+    P1080,
+    P720,
+    P480,
+}
+
+pub const VIDEO_RESOLUTION_PRESETS: &[VideoResolutionPreset] = &[
+    VideoResolutionPreset::Original,
+    VideoResolutionPreset::P1080,
+    VideoResolutionPreset::P720,
+    VideoResolutionPreset::P480,
+];
+
+impl VideoResolutionPreset {
+    pub const fn max_short_edge(self) -> Option<u32> {
+        match self {
+            Self::Original => None,
+            Self::P1080 => Some(1080),
+            Self::P720 => Some(720),
+            Self::P480 => Some(480),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum GifWidthPreset {
+    #[default]
+    Auto,
+    W720,
+    W480,
+    W360,
+}
+
+pub const GIF_WIDTH_PRESETS: &[GifWidthPreset] = &[
+    GifWidthPreset::Auto,
+    GifWidthPreset::W720,
+    GifWidthPreset::W480,
+    GifWidthPreset::W360,
+];
+
+impl GifWidthPreset {
+    pub const fn max_width(self) -> Option<u32> {
+        match self {
+            Self::Auto => None,
+            Self::W720 => Some(720),
+            Self::W480 => Some(480),
+            Self::W360 => Some(360),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SizeControlKind {
+    ImageScale,
+    VideoResolution,
+    GifWidth,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedGifParams {
+    pub max_width: u32,
+    pub fps: u8,
+    pub max_colors: u16,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ConversionOptions {
-    pub quality: QualityPreset,
+    pub quality: QualitySetting,
+    pub image_scale: ImageScalePreset,
+    pub video_resolution: VideoResolutionPreset,
+    pub gif_width: GifWidthPreset,
     pub output_dir: Option<PathBuf>,
+}
+
+fn custom_quality_t(percent: u8) -> f64 {
+    f64::from(percent.clamp(MIN_CUSTOM_QUALITY, MAX_CUSTOM_QUALITY) - MIN_CUSTOM_QUALITY)
+        / f64::from(MAX_CUSTOM_QUALITY - MIN_CUSTOM_QUALITY)
+}
+
+fn snap_bitrate(ladder: &[u16], t: f64) -> u16 {
+    debug_assert!(!ladder.is_empty());
+    let max_index = ladder.len() - 1;
+    let index = ((t * max_index as f64).round() as usize).min(max_index);
+    ladder[index]
+}
+
+pub fn resolve_gif_params(quality: QualitySetting, gif_width: GifWidthPreset) -> ResolvedGifParams {
+    let (auto_width, fps, max_colors) = match quality {
+        QualitySetting::Preset(QualityPreset::High) => (720, 15, 256),
+        QualitySetting::Preset(QualityPreset::Standard) => (480, 12, 192),
+        QualitySetting::Preset(QualityPreset::Compact) => (360, 8, 128),
+        QualitySetting::Custom(percent) => {
+            let t = custom_quality_t(percent);
+            let fps = (6.0 + 14.0 * t).round() as u8;
+            let max_colors = (64.0 + 192.0 * t).round() as u16;
+            let auto_w = (((320.0 + 400.0 * t) / 16.0).round() as u32) * 16;
+            (auto_w, fps, max_colors)
+        }
+    };
+    let max_width = gif_width.max_width().unwrap_or(auto_width);
+    ResolvedGifParams {
+        max_width,
+        fps,
+        max_colors,
+    }
+}
+
+pub fn resolve_video_params(format: OutputFormat, quality: QualitySetting) -> Option<(u8, u16)> {
+    const H264_AUDIO_LADDER: &[u16] = &[96, 128, 160, 192, 256, 320];
+    const WEBM_AUDIO_LADDER: &[u16] = &[64, 96, 128, 160, 192, 256];
+
+    match format {
+        OutputFormat::Mp4 | OutputFormat::Mov | OutputFormat::Mkv => Some(match quality {
+            QualitySetting::Preset(QualityPreset::High) => (18, 192),
+            QualitySetting::Preset(QualityPreset::Standard) => (23, 128),
+            QualitySetting::Preset(QualityPreset::Compact) => (28, 96),
+            QualitySetting::Custom(percent) => {
+                let t = custom_quality_t(percent);
+                let crf = (34.0 - 20.0 * t).round() as u8;
+                let audio_kbps = snap_bitrate(H264_AUDIO_LADDER, t);
+                (crf, audio_kbps)
+            }
+        }),
+        OutputFormat::Webm => Some(match quality {
+            QualitySetting::Preset(QualityPreset::High) => (26, 160),
+            QualitySetting::Preset(QualityPreset::Standard) => (32, 128),
+            QualitySetting::Preset(QualityPreset::Compact) => (38, 96),
+            QualitySetting::Custom(percent) => {
+                let t = custom_quality_t(percent);
+                let crf = (44.0 - 24.0 * t).round() as u8;
+                let audio_kbps = snap_bitrate(WEBM_AUDIO_LADDER, t);
+                (crf, audio_kbps)
+            }
+        }),
+        OutputFormat::Avi => Some(match quality {
+            QualitySetting::Preset(QualityPreset::High) => (3, 192),
+            QualitySetting::Preset(QualityPreset::Standard) => (5, 128),
+            QualitySetting::Preset(QualityPreset::Compact) => (8, 96),
+            QualitySetting::Custom(percent) => {
+                let t = custom_quality_t(percent);
+                let qscale = (12.0 - 10.0 * t).round() as u8;
+                let audio_kbps = snap_bitrate(H264_AUDIO_LADDER, t);
+                (qscale, audio_kbps)
+            }
+        }),
+        _ => None,
+    }
+}
+
+pub fn resolve_image_quality(format: OutputFormat, quality: QualitySetting) -> Option<u8> {
+    match format {
+        OutputFormat::Jpg => Some(match quality {
+            QualitySetting::Preset(QualityPreset::High) => 2,
+            QualitySetting::Preset(QualityPreset::Standard) => 5,
+            QualitySetting::Preset(QualityPreset::Compact) => 10,
+            QualitySetting::Custom(percent) => {
+                let t = custom_quality_t(percent);
+                (18.0 - 16.0 * t).round() as u8
+            }
+        }),
+        OutputFormat::Webp => Some(match quality {
+            QualitySetting::Preset(QualityPreset::High) => 90,
+            QualitySetting::Preset(QualityPreset::Standard) => 75,
+            QualitySetting::Preset(QualityPreset::Compact) => 55,
+            QualitySetting::Custom(percent) => {
+                percent.clamp(MIN_CUSTOM_QUALITY, MAX_CUSTOM_QUALITY)
+            }
+        }),
+        _ => None,
+    }
+}
+
+pub fn resolve_audio_quality(format: OutputFormat, quality: QualitySetting) -> Option<u16> {
+    const MP3_LADDER: &[u16] = &[64, 96, 128, 160, 192, 224, 256, 320];
+    const M4A_LADDER: &[u16] = &[64, 96, 128, 160, 192, 256, 320];
+    const OPUS_LADDER: &[u16] = &[48, 64, 96, 128, 160, 192, 256];
+
+    match format {
+        OutputFormat::Mp3 => Some(match quality {
+            QualitySetting::Preset(QualityPreset::High) => 320,
+            QualitySetting::Preset(QualityPreset::Standard) => 192,
+            QualitySetting::Preset(QualityPreset::Compact) => 128,
+            QualitySetting::Custom(percent) => snap_bitrate(MP3_LADDER, custom_quality_t(percent)),
+        }),
+        OutputFormat::M4a => Some(match quality {
+            QualitySetting::Preset(QualityPreset::High) => 256,
+            QualitySetting::Preset(QualityPreset::Standard) => 192,
+            QualitySetting::Preset(QualityPreset::Compact) => 128,
+            QualitySetting::Custom(percent) => snap_bitrate(M4A_LADDER, custom_quality_t(percent)),
+        }),
+        OutputFormat::Ogg => Some(match quality {
+            QualitySetting::Preset(QualityPreset::High) => 7,
+            QualitySetting::Preset(QualityPreset::Standard) => 5,
+            QualitySetting::Preset(QualityPreset::Compact) => 3,
+            QualitySetting::Custom(percent) => {
+                (1.0 + 8.0 * custom_quality_t(percent)).round() as u16
+            }
+        }),
+        OutputFormat::Opus => Some(match quality {
+            QualitySetting::Preset(QualityPreset::High) => 192,
+            QualitySetting::Preset(QualityPreset::Standard) => 128,
+            QualitySetting::Preset(QualityPreset::Compact) => 96,
+            QualitySetting::Custom(percent) => snap_bitrate(OPUS_LADDER, custom_quality_t(percent)),
+        }),
+        _ => None,
+    }
 }
 
 static TEMPORARY_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -188,6 +458,17 @@ impl OutputFormat {
         }
     }
 
+    pub const fn size_control_kind(self, input_kind: MediaKind) -> Option<SizeControlKind> {
+        if self.is_animated_gif(input_kind) {
+            return Some(SizeControlKind::GifWidth);
+        }
+        match self.kind() {
+            MediaKind::Image => Some(SizeControlKind::ImageScale),
+            MediaKind::Video => Some(SizeControlKind::VideoResolution),
+            MediaKind::Audio => None,
+        }
+    }
+
     pub const fn tracks_duration_progress(self, input_kind: MediaKind) -> bool {
         !matches!(input_kind, MediaKind::Image)
     }
@@ -196,11 +477,11 @@ impl OutputFormat {
         let mut args = Vec::new();
 
         if self.is_animated_gif(input_kind) {
-            let (max_width, fps, max_colors) = match options.quality {
-                QualityPreset::High => (720, 15, 256),
-                QualityPreset::Standard => (480, 12, 192),
-                QualityPreset::Compact => (360, 8, 128),
-            };
+            let ResolvedGifParams {
+                max_width,
+                fps,
+                max_colors,
+            } = resolve_gif_params(options.quality, options.gif_width);
             let filtergraph = format!(
                 "fps={fps},scale='min({max_width},iw)':-1:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors={max_colors}[p];[s1][p]paletteuse"
             );
@@ -214,9 +495,27 @@ impl OutputFormat {
         match self.kind() {
             MediaKind::Image => {
                 push_args(&mut args, &["-map", "0:v:0", "-frames:v", "1", "-an"]);
+                if let Some(percent) = options.image_scale.percent() {
+                    let factor = match percent {
+                        75 => "0.75",
+                        50 => "0.5",
+                        25 => "0.25",
+                        other => unreachable!("unsupported image scale percent: {other}"),
+                    };
+                    args.push("-vf".to_owned());
+                    args.push(format!(
+                        "scale='max(1,round(iw*{factor}))':'max(1,round(ih*{factor}))':flags=lanczos"
+                    ));
+                }
             }
             MediaKind::Video => {
                 push_args(&mut args, &["-map", "0:v:0", "-map", "0:a?"]);
+                if let Some(s) = options.video_resolution.max_short_edge() {
+                    args.push("-vf".to_owned());
+                    args.push(format!(
+                        "scale=w='if(gte(iw,ih),max(2,trunc(iw*min(ih,{s})/ih/2)*2),max(2,trunc(min(iw,{s})/2)*2))':h='if(gte(iw,ih),max(2,trunc(min(ih,{s})/2)*2),max(2,trunc(ih*min(iw,{s})/iw/2)*2))':flags=lanczos"
+                    ));
+                }
             }
             MediaKind::Audio => {
                 push_args(&mut args, &["-vn", "-map", "0:a:0"]);
@@ -225,61 +524,49 @@ impl OutputFormat {
 
         match self {
             Self::Jpg => {
-                let qscale = match options.quality {
-                    QualityPreset::High => "2",
-                    QualityPreset::Standard => "5",
-                    QualityPreset::Compact => "10",
-                };
-                push_args(&mut args, &["-c:v", "mjpeg", "-q:v", qscale]);
+                let qscale = resolve_image_quality(self, options.quality)
+                    .expect("JPG resolves image quality")
+                    .to_string();
+                push_args(&mut args, &["-c:v", "mjpeg", "-q:v", &qscale]);
             }
             Self::Png => push_args(&mut args, &["-c:v", "png"]),
             Self::Webp => {
-                let quality = match options.quality {
-                    QualityPreset::High => "90",
-                    QualityPreset::Standard => "75",
-                    QualityPreset::Compact => "55",
-                };
-                push_args(&mut args, &["-c:v", "libwebp", "-quality", quality]);
+                let quality = resolve_image_quality(self, options.quality)
+                    .expect("WebP resolves image quality")
+                    .to_string();
+                push_args(&mut args, &["-c:v", "libwebp", "-quality", &quality]);
             }
             Self::Bmp => push_args(&mut args, &["-c:v", "bmp"]),
             Self::Tiff => push_args(&mut args, &["-c:v", "tiff"]),
             Self::Gif => push_args(&mut args, &["-c:v", "gif"]),
             Self::Mp4 | Self::Mov | Self::Mkv | Self::Webm | Self::Avi => {
-                args.extend(video_encoder_args(self, options.quality, true));
+                args.extend(video_encoder_args_with_setting(self, options.quality, true));
             }
             Self::Mp3 => {
-                let bitrate = match options.quality {
-                    QualityPreset::High => "320k",
-                    QualityPreset::Standard => "192k",
-                    QualityPreset::Compact => "128k",
-                };
-                push_args(&mut args, &["-c:a", "libmp3lame", "-b:a", bitrate]);
+                let bitrate = resolve_audio_quality(self, options.quality)
+                    .expect("MP3 resolves audio quality");
+                let bitrate_arg = format!("{bitrate}k");
+                push_args(&mut args, &["-c:a", "libmp3lame", "-b:a", &bitrate_arg]);
             }
             Self::Wav => push_args(&mut args, &["-c:a", "pcm_s16le"]),
             Self::Flac => push_args(&mut args, &["-c:a", "flac"]),
             Self::M4a => {
-                let bitrate = match options.quality {
-                    QualityPreset::High => "256k",
-                    QualityPreset::Standard => "192k",
-                    QualityPreset::Compact => "128k",
-                };
-                push_args(&mut args, &["-c:a", "aac", "-b:a", bitrate]);
+                let bitrate = resolve_audio_quality(self, options.quality)
+                    .expect("M4A resolves audio quality");
+                let bitrate_arg = format!("{bitrate}k");
+                push_args(&mut args, &["-c:a", "aac", "-b:a", &bitrate_arg]);
             }
             Self::Ogg => {
-                let qscale = match options.quality {
-                    QualityPreset::High => "7",
-                    QualityPreset::Standard => "5",
-                    QualityPreset::Compact => "3",
-                };
-                push_args(&mut args, &["-c:a", "libvorbis", "-q:a", qscale]);
+                let qscale = resolve_audio_quality(self, options.quality)
+                    .expect("OGG resolves audio quality")
+                    .to_string();
+                push_args(&mut args, &["-c:a", "libvorbis", "-q:a", &qscale]);
             }
             Self::Opus => {
-                let bitrate = match options.quality {
-                    QualityPreset::High => "192k",
-                    QualityPreset::Standard => "128k",
-                    QualityPreset::Compact => "96k",
-                };
-                push_args(&mut args, &["-c:a", "libopus", "-b:a", bitrate]);
+                let bitrate = resolve_audio_quality(self, options.quality)
+                    .expect("OPUS resolves audio quality");
+                let bitrate_arg = format!("{bitrate}k");
+                push_args(&mut args, &["-c:a", "libopus", "-b:a", &bitrate_arg]);
             }
         }
 
@@ -292,65 +579,76 @@ pub(crate) fn video_encoder_args(
     quality: QualityPreset,
     include_audio: bool,
 ) -> Vec<String> {
+    video_encoder_args_with_setting(format, QualitySetting::Preset(quality), include_audio)
+}
+
+fn video_encoder_args_with_setting(
+    format: OutputFormat,
+    quality: QualitySetting,
+    include_audio: bool,
+) -> Vec<String> {
+    let Some((video_param, audio_kbps)) = resolve_video_params(format, quality) else {
+        return Vec::new();
+    };
+    let video_param = video_param.to_string();
+    let audio_bitrate = format!("{audio_kbps}k");
+
     let mut args = Vec::new();
     match format {
         OutputFormat::Mp4 | OutputFormat::Mov => {
-            let (crf, audio_bitrate) = match quality {
-                QualityPreset::High => ("18", "192k"),
-                QualityPreset::Standard => ("23", "128k"),
-                QualityPreset::Compact => ("28", "96k"),
-            };
             push_args(
                 &mut args,
                 &[
-                    "-c:v", "libx264", "-preset", "veryfast", "-crf", crf, "-pix_fmt", "yuv420p",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "veryfast",
+                    "-crf",
+                    &video_param,
+                    "-pix_fmt",
+                    "yuv420p",
                 ],
             );
             if include_audio {
-                push_args(&mut args, &["-c:a", "aac", "-b:a", audio_bitrate]);
+                push_args(&mut args, &["-c:a", "aac", "-b:a", &audio_bitrate]);
             } else {
                 push_args(&mut args, &["-an"]);
             }
             push_args(&mut args, &["-movflags", "+faststart"]);
         }
         OutputFormat::Mkv => {
-            let (crf, audio_bitrate) = match quality {
-                QualityPreset::High => ("18", "192k"),
-                QualityPreset::Standard => ("23", "128k"),
-                QualityPreset::Compact => ("28", "96k"),
-            };
             push_args(
                 &mut args,
-                &["-c:v", "libx264", "-preset", "veryfast", "-crf", crf],
+                &[
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "veryfast",
+                    "-crf",
+                    &video_param,
+                ],
             );
             if include_audio {
-                push_args(&mut args, &["-c:a", "aac", "-b:a", audio_bitrate]);
+                push_args(&mut args, &["-c:a", "aac", "-b:a", &audio_bitrate]);
             } else {
                 push_args(&mut args, &["-an"]);
             }
         }
         OutputFormat::Webm => {
-            let (crf, audio_bitrate) = match quality {
-                QualityPreset::High => ("26", "160k"),
-                QualityPreset::Standard => ("32", "128k"),
-                QualityPreset::Compact => ("38", "96k"),
-            };
-            push_args(&mut args, &["-c:v", "libvpx-vp9", "-crf", crf, "-b:v", "0"]);
+            push_args(
+                &mut args,
+                &["-c:v", "libvpx-vp9", "-crf", &video_param, "-b:v", "0"],
+            );
             if include_audio {
-                push_args(&mut args, &["-c:a", "libopus", "-b:a", audio_bitrate]);
+                push_args(&mut args, &["-c:a", "libopus", "-b:a", &audio_bitrate]);
             } else {
                 push_args(&mut args, &["-an"]);
             }
         }
         OutputFormat::Avi => {
-            let (qscale, audio_bitrate) = match quality {
-                QualityPreset::High => ("3", "192k"),
-                QualityPreset::Standard => ("5", "128k"),
-                QualityPreset::Compact => ("8", "96k"),
-            };
-            push_args(&mut args, &["-c:v", "mpeg4", "-q:v", qscale]);
+            push_args(&mut args, &["-c:v", "mpeg4", "-q:v", &video_param]);
             if include_audio {
-                push_args(&mut args, &["-c:a", "libmp3lame", "-b:a", audio_bitrate]);
+                push_args(&mut args, &["-c:a", "libmp3lame", "-b:a", &audio_bitrate]);
             } else {
                 push_args(&mut args, &["-an"]);
             }
@@ -659,9 +957,22 @@ mod tests {
     fn preset_defaults_match_contract() {
         assert_eq!(QualityPreset::default(), QualityPreset::Standard);
         assert_eq!(
+            QualitySetting::default(),
+            QualitySetting::Preset(QualityPreset::Standard)
+        );
+        assert_eq!(ImageScalePreset::default(), ImageScalePreset::Original);
+        assert_eq!(
+            VideoResolutionPreset::default(),
+            VideoResolutionPreset::Original
+        );
+        assert_eq!(GifWidthPreset::default(), GifWidthPreset::Auto);
+        assert_eq!(
             ConversionOptions::default(),
             ConversionOptions {
-                quality: QualityPreset::Standard,
+                quality: QualitySetting::Preset(QualityPreset::Standard),
+                image_scale: ImageScalePreset::Original,
+                video_resolution: VideoResolutionPreset::Original,
+                gif_width: GifWidthPreset::Auto,
                 output_dir: None,
             }
         );
@@ -672,6 +983,33 @@ mod tests {
                 QualityPreset::High,
                 QualityPreset::Standard,
                 QualityPreset::Compact
+            ]
+        );
+        assert_eq!(
+            IMAGE_SCALE_PRESETS,
+            &[
+                ImageScalePreset::Original,
+                ImageScalePreset::P75,
+                ImageScalePreset::P50,
+                ImageScalePreset::P25,
+            ]
+        );
+        assert_eq!(
+            VIDEO_RESOLUTION_PRESETS,
+            &[
+                VideoResolutionPreset::Original,
+                VideoResolutionPreset::P1080,
+                VideoResolutionPreset::P720,
+                VideoResolutionPreset::P480,
+            ]
+        );
+        assert_eq!(
+            GIF_WIDTH_PRESETS,
+            &[
+                GifWidthPreset::Auto,
+                GifWidthPreset::W720,
+                GifWidthPreset::W480,
+                GifWidthPreset::W360,
             ]
         );
     }
@@ -1062,16 +1400,16 @@ mod tests {
     #[test]
     fn ffmpeg_args_apply_quality_presets_and_couple_gif_dimensions() {
         let high = ConversionOptions {
-            quality: QualityPreset::High,
-            output_dir: None,
+            quality: QualitySetting::Preset(QualityPreset::High),
+            ..ConversionOptions::default()
         };
         let standard = ConversionOptions {
-            quality: QualityPreset::Standard,
-            output_dir: None,
+            quality: QualitySetting::Preset(QualityPreset::Standard),
+            ..ConversionOptions::default()
         };
         let compact = ConversionOptions {
-            quality: QualityPreset::Compact,
-            output_dir: None,
+            quality: QualitySetting::Preset(QualityPreset::Compact),
+            ..ConversionOptions::default()
         };
 
         assert_eq!(
@@ -1215,8 +1553,8 @@ mod tests {
 
         for preset in QUALITY_PRESETS {
             let options = ConversionOptions {
-                quality: *preset,
-                output_dir: None,
+                quality: QualitySetting::Preset(*preset),
+                ..ConversionOptions::default()
             };
             for format in IMAGE_FORMATS {
                 let args = format.ffmpeg_args(MediaKind::Image, &options);
@@ -1430,5 +1768,548 @@ mod tests {
             assert!(!muted.iter().any(|arg| arg == "-c:a"), "{format:?}");
             assert!(!muted.iter().any(|arg| arg == "-b:a"), "{format:?}");
         }
+    }
+
+    #[test]
+    fn quality_setting_clamps_custom_percent_and_exposes_accessors() {
+        assert_eq!(MIN_CUSTOM_QUALITY, 10);
+        assert_eq!(MAX_CUSTOM_QUALITY, 100);
+        assert_eq!(DEFAULT_CUSTOM_QUALITY, 80);
+
+        assert_eq!(QualitySetting::custom(0), QualitySetting::Custom(10));
+        assert_eq!(QualitySetting::custom(9), QualitySetting::Custom(10));
+        assert_eq!(QualitySetting::custom(10), QualitySetting::Custom(10));
+        assert_eq!(QualitySetting::custom(80), QualitySetting::Custom(80));
+        assert_eq!(QualitySetting::custom(100), QualitySetting::Custom(100));
+        assert_eq!(QualitySetting::custom(255), QualitySetting::Custom(100));
+
+        let preset = QualitySetting::Preset(QualityPreset::High);
+        assert_eq!(preset.preset(), Some(QualityPreset::High));
+        assert_eq!(preset.custom_percent(), None);
+
+        let custom = QualitySetting::custom(75);
+        assert_eq!(custom.preset(), None);
+        assert_eq!(custom.custom_percent(), Some(75));
+    }
+
+    #[test]
+    fn size_presets_and_visibility_matrix_match_contract() {
+        assert_eq!(ImageScalePreset::Original.percent(), None);
+        assert_eq!(ImageScalePreset::P75.percent(), Some(75));
+        assert_eq!(ImageScalePreset::P50.percent(), Some(50));
+        assert_eq!(ImageScalePreset::P25.percent(), Some(25));
+
+        assert_eq!(VideoResolutionPreset::Original.max_short_edge(), None);
+        assert_eq!(VideoResolutionPreset::P1080.max_short_edge(), Some(1080));
+        assert_eq!(VideoResolutionPreset::P720.max_short_edge(), Some(720));
+        assert_eq!(VideoResolutionPreset::P480.max_short_edge(), Some(480));
+
+        assert_eq!(GifWidthPreset::Auto.max_width(), None);
+        assert_eq!(GifWidthPreset::W720.max_width(), Some(720));
+        assert_eq!(GifWidthPreset::W480.max_width(), Some(480));
+        assert_eq!(GifWidthPreset::W360.max_width(), Some(360));
+
+        for format in IMAGE_FORMATS {
+            assert_eq!(
+                format.size_control_kind(MediaKind::Image),
+                Some(SizeControlKind::ImageScale),
+                "Image -> {format:?}"
+            );
+        }
+        for format in VIDEO_FORMATS {
+            assert_eq!(
+                format.size_control_kind(MediaKind::Video),
+                Some(SizeControlKind::VideoResolution),
+                "Video -> {format:?}"
+            );
+        }
+        assert_eq!(
+            OutputFormat::Gif.size_control_kind(MediaKind::Video),
+            Some(SizeControlKind::GifWidth)
+        );
+        for format in AUDIO_FORMATS {
+            assert_eq!(
+                format.size_control_kind(MediaKind::Video),
+                None,
+                "Video -> {format:?}"
+            );
+            assert_eq!(
+                format.size_control_kind(MediaKind::Audio),
+                None,
+                "Audio -> {format:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parameter_resolvers_match_presets_and_monotonic_custom_curves() {
+        assert_eq!(
+            resolve_gif_params(
+                QualitySetting::Preset(QualityPreset::High),
+                GifWidthPreset::Auto
+            ),
+            ResolvedGifParams {
+                max_width: 720,
+                fps: 15,
+                max_colors: 256,
+            }
+        );
+        assert_eq!(
+            resolve_gif_params(
+                QualitySetting::Preset(QualityPreset::Standard),
+                GifWidthPreset::Auto
+            ),
+            ResolvedGifParams {
+                max_width: 480,
+                fps: 12,
+                max_colors: 192,
+            }
+        );
+        assert_eq!(
+            resolve_gif_params(
+                QualitySetting::Preset(QualityPreset::Compact),
+                GifWidthPreset::Auto
+            ),
+            ResolvedGifParams {
+                max_width: 360,
+                fps: 8,
+                max_colors: 128,
+            }
+        );
+        assert_eq!(
+            resolve_gif_params(
+                QualitySetting::Preset(QualityPreset::High),
+                GifWidthPreset::W360
+            ),
+            ResolvedGifParams {
+                max_width: 360,
+                fps: 15,
+                max_colors: 256,
+            }
+        );
+        assert_eq!(
+            resolve_gif_params(QualitySetting::Custom(10), GifWidthPreset::Auto),
+            ResolvedGifParams {
+                max_width: 320,
+                fps: 6,
+                max_colors: 64,
+            }
+        );
+        assert_eq!(
+            resolve_gif_params(QualitySetting::Custom(100), GifWidthPreset::Auto),
+            ResolvedGifParams {
+                max_width: 720,
+                fps: 20,
+                max_colors: 256,
+            }
+        );
+        assert_eq!(
+            resolve_gif_params(QualitySetting::Custom(80), GifWidthPreset::Auto),
+            ResolvedGifParams {
+                max_width: 624,
+                fps: 17,
+                max_colors: 213,
+            }
+        );
+        assert_eq!(
+            resolve_gif_params(QualitySetting::Custom(80), GifWidthPreset::W480),
+            ResolvedGifParams {
+                max_width: 480,
+                fps: 17,
+                max_colors: 213,
+            }
+        );
+
+        assert_eq!(
+            resolve_video_params(OutputFormat::Mp4, QualitySetting::Custom(10)),
+            Some((34, 96))
+        );
+        assert_eq!(
+            resolve_video_params(OutputFormat::Mp4, QualitySetting::Custom(100)),
+            Some((14, 320))
+        );
+        assert_eq!(
+            resolve_video_params(OutputFormat::Webm, QualitySetting::Custom(10)),
+            Some((44, 64))
+        );
+        assert_eq!(
+            resolve_video_params(OutputFormat::Webm, QualitySetting::Custom(100)),
+            Some((20, 256))
+        );
+        assert_eq!(
+            resolve_video_params(OutputFormat::Avi, QualitySetting::Custom(10)),
+            Some((12, 96))
+        );
+        assert_eq!(
+            resolve_video_params(OutputFormat::Avi, QualitySetting::Custom(100)),
+            Some((2, 320))
+        );
+        assert_eq!(
+            resolve_video_params(OutputFormat::Png, QualitySetting::Custom(80)),
+            None
+        );
+
+        assert_eq!(
+            resolve_image_quality(OutputFormat::Jpg, QualitySetting::Custom(10)),
+            Some(18)
+        );
+        assert_eq!(
+            resolve_image_quality(OutputFormat::Jpg, QualitySetting::Custom(80)),
+            Some(6)
+        );
+        assert_eq!(
+            resolve_image_quality(OutputFormat::Jpg, QualitySetting::Custom(100)),
+            Some(2)
+        );
+        assert_eq!(
+            resolve_image_quality(OutputFormat::Webp, QualitySetting::Custom(10)),
+            Some(10)
+        );
+        assert_eq!(
+            resolve_image_quality(OutputFormat::Webp, QualitySetting::Custom(82)),
+            Some(82)
+        );
+        assert_eq!(
+            resolve_image_quality(OutputFormat::Webp, QualitySetting::Custom(100)),
+            Some(100)
+        );
+        assert_eq!(
+            resolve_image_quality(OutputFormat::Webp, QualitySetting::Custom(3)),
+            Some(10)
+        );
+        assert_eq!(
+            resolve_image_quality(OutputFormat::Webp, QualitySetting::Custom(250)),
+            Some(100)
+        );
+        assert_eq!(
+            resolve_image_quality(OutputFormat::Png, QualitySetting::Custom(80)),
+            None
+        );
+
+        assert_eq!(
+            resolve_audio_quality(OutputFormat::Mp3, QualitySetting::Custom(10)),
+            Some(64)
+        );
+        assert_eq!(
+            resolve_audio_quality(OutputFormat::Mp3, QualitySetting::Custom(100)),
+            Some(320)
+        );
+        assert_eq!(
+            resolve_audio_quality(OutputFormat::M4a, QualitySetting::Custom(10)),
+            Some(64)
+        );
+        assert_eq!(
+            resolve_audio_quality(OutputFormat::M4a, QualitySetting::Custom(100)),
+            Some(320)
+        );
+        assert_eq!(
+            resolve_audio_quality(OutputFormat::Ogg, QualitySetting::Custom(10)),
+            Some(1)
+        );
+        assert_eq!(
+            resolve_audio_quality(OutputFormat::Ogg, QualitySetting::Custom(100)),
+            Some(9)
+        );
+        assert_eq!(
+            resolve_audio_quality(OutputFormat::Opus, QualitySetting::Custom(10)),
+            Some(48)
+        );
+        assert_eq!(
+            resolve_audio_quality(OutputFormat::Opus, QualitySetting::Custom(100)),
+            Some(256)
+        );
+        assert_eq!(
+            resolve_audio_quality(OutputFormat::Flac, QualitySetting::Custom(80)),
+            None
+        );
+        assert_eq!(
+            resolve_audio_quality(OutputFormat::Wav, QualitySetting::Custom(80)),
+            None
+        );
+
+        // Out-of-range raw Custom values clamp identically to MIN/MAX bounds.
+        assert_eq!(
+            resolve_gif_params(QualitySetting::Custom(0), GifWidthPreset::Auto),
+            resolve_gif_params(QualitySetting::Custom(10), GifWidthPreset::Auto)
+        );
+        assert_eq!(
+            resolve_gif_params(QualitySetting::Custom(255), GifWidthPreset::Auto),
+            resolve_gif_params(QualitySetting::Custom(100), GifWidthPreset::Auto)
+        );
+
+        // Monotonicity across 10..=100 for every resolver.
+        let mut prev_gif = resolve_gif_params(QualitySetting::Custom(10), GifWidthPreset::Auto);
+        let mut prev_mp4 = resolve_video_params(OutputFormat::Mp4, QualitySetting::Custom(10))
+            .expect("mp4 params");
+        let mut prev_webm = resolve_video_params(OutputFormat::Webm, QualitySetting::Custom(10))
+            .expect("webm params");
+        let mut prev_avi = resolve_video_params(OutputFormat::Avi, QualitySetting::Custom(10))
+            .expect("avi params");
+        let mut prev_jpg = resolve_image_quality(OutputFormat::Jpg, QualitySetting::Custom(10))
+            .expect("jpg quality");
+        let mut prev_webp = resolve_image_quality(OutputFormat::Webp, QualitySetting::Custom(10))
+            .expect("webp quality");
+        let mut prev_mp3 = resolve_audio_quality(OutputFormat::Mp3, QualitySetting::Custom(10))
+            .expect("mp3 quality");
+        let mut prev_m4a = resolve_audio_quality(OutputFormat::M4a, QualitySetting::Custom(10))
+            .expect("m4a quality");
+        let mut prev_ogg = resolve_audio_quality(OutputFormat::Ogg, QualitySetting::Custom(10))
+            .expect("ogg quality");
+        let mut prev_opus = resolve_audio_quality(OutputFormat::Opus, QualitySetting::Custom(10))
+            .expect("opus quality");
+
+        for percent in MIN_CUSTOM_QUALITY..=MAX_CUSTOM_QUALITY {
+            let setting = QualitySetting::custom(percent);
+            let gif = resolve_gif_params(setting, GifWidthPreset::Auto);
+            assert!(gif.max_width >= prev_gif.max_width);
+            assert!(gif.max_width.is_multiple_of(16));
+            assert!(gif.fps >= prev_gif.fps);
+            assert!(gif.max_colors >= prev_gif.max_colors);
+            prev_gif = gif;
+
+            let mp4 = resolve_video_params(OutputFormat::Mp4, setting).expect("mp4 params");
+            assert!(mp4.0 <= prev_mp4.0);
+            assert!(mp4.1 >= prev_mp4.1);
+            prev_mp4 = mp4;
+
+            let webm = resolve_video_params(OutputFormat::Webm, setting).expect("webm params");
+            assert!(webm.0 <= prev_webm.0);
+            assert!(webm.1 >= prev_webm.1);
+            prev_webm = webm;
+
+            let avi = resolve_video_params(OutputFormat::Avi, setting).expect("avi params");
+            assert!(avi.0 <= prev_avi.0);
+            assert!(avi.1 >= prev_avi.1);
+            prev_avi = avi;
+
+            let jpg = resolve_image_quality(OutputFormat::Jpg, setting).expect("jpg quality");
+            assert!(jpg <= prev_jpg);
+            prev_jpg = jpg;
+
+            let webp = resolve_image_quality(OutputFormat::Webp, setting).expect("webp quality");
+            assert!(webp >= prev_webp);
+            prev_webp = webp;
+
+            let mp3 = resolve_audio_quality(OutputFormat::Mp3, setting).expect("mp3 quality");
+            assert!(mp3 >= prev_mp3);
+            prev_mp3 = mp3;
+
+            let m4a = resolve_audio_quality(OutputFormat::M4a, setting).expect("m4a quality");
+            assert!(m4a >= prev_m4a);
+            prev_m4a = m4a;
+
+            let ogg = resolve_audio_quality(OutputFormat::Ogg, setting).expect("ogg quality");
+            assert!(ogg >= prev_ogg);
+            prev_ogg = ogg;
+
+            let opus = resolve_audio_quality(OutputFormat::Opus, setting).expect("opus quality");
+            assert!(opus >= prev_opus);
+            prev_opus = opus;
+        }
+    }
+
+    #[test]
+    fn ffmpeg_args_apply_image_scale_and_video_short_edge_filters() {
+        for (preset, factor) in [
+            (ImageScalePreset::P75, "0.75"),
+            (ImageScalePreset::P50, "0.5"),
+            (ImageScalePreset::P25, "0.25"),
+        ] {
+            let options = ConversionOptions {
+                image_scale: preset,
+                video_resolution: VideoResolutionPreset::P480,
+                gif_width: GifWidthPreset::W360,
+                ..ConversionOptions::default()
+            };
+            let expected_vf = format!(
+                "scale='max(1,round(iw*{factor}))':'max(1,round(ih*{factor}))':flags=lanczos"
+            );
+            for format in IMAGE_FORMATS {
+                let args = format.ffmpeg_args(MediaKind::Image, &options);
+                let vf_pos = args
+                    .iter()
+                    .position(|arg| arg == "-vf")
+                    .expect("image scaling must add -vf");
+                assert_eq!(args[vf_pos + 1], expected_vf, "Image -> {format:?}");
+            }
+        }
+
+        for (preset, short_edge) in [
+            (VideoResolutionPreset::P1080, 1080_u32),
+            (VideoResolutionPreset::P720, 720_u32),
+            (VideoResolutionPreset::P480, 480_u32),
+        ] {
+            let options = ConversionOptions {
+                video_resolution: preset,
+                image_scale: ImageScalePreset::P25,
+                gif_width: GifWidthPreset::W360,
+                ..ConversionOptions::default()
+            };
+            let expected_vf = format!(
+                "scale=w='if(gte(iw,ih),max(2,trunc(iw*min(ih,{short_edge})/ih/2)*2),max(2,trunc(min(iw,{short_edge})/2)*2))':h='if(gte(iw,ih),max(2,trunc(min(ih,{short_edge})/2)*2),max(2,trunc(ih*min(iw,{short_edge})/iw/2)*2))':flags=lanczos"
+            );
+            for format in VIDEO_FORMATS {
+                let args = format.ffmpeg_args(MediaKind::Video, &options);
+                let vf_pos = args
+                    .iter()
+                    .position(|arg| arg == "-vf")
+                    .expect("video resolution must add -vf");
+                assert_eq!(args[vf_pos + 1], expected_vf, "Video -> {format:?}");
+            }
+
+            // Video -> Audio extraction ignores video_resolution and emits no -vf.
+            for format in AUDIO_FORMATS {
+                let args = format.ffmpeg_args(MediaKind::Video, &options);
+                assert!(
+                    !args.iter().any(|arg| arg == "-vf"),
+                    "Video -> {format:?} should omit -vf"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ffmpeg_args_apply_custom_quality_and_gif_width_override() {
+        let custom_low = ConversionOptions {
+            quality: QualitySetting::custom(10),
+            ..ConversionOptions::default()
+        };
+        let custom_high = ConversionOptions {
+            quality: QualitySetting::custom(100),
+            gif_width: GifWidthPreset::W480,
+            ..ConversionOptions::default()
+        };
+
+        assert_eq!(
+            OutputFormat::Jpg.ffmpeg_args(MediaKind::Image, &custom_low),
+            string_vec(&[
+                "-map",
+                "0:v:0",
+                "-frames:v",
+                "1",
+                "-an",
+                "-c:v",
+                "mjpeg",
+                "-q:v",
+                "18",
+            ])
+        );
+        assert_eq!(
+            OutputFormat::Webp.ffmpeg_args(MediaKind::Image, &custom_high),
+            string_vec(&[
+                "-map",
+                "0:v:0",
+                "-frames:v",
+                "1",
+                "-an",
+                "-c:v",
+                "libwebp",
+                "-quality",
+                "100",
+            ])
+        );
+        assert_eq!(
+            OutputFormat::Mp4.ffmpeg_args(MediaKind::Video, &custom_low),
+            string_vec(&[
+                "-map",
+                "0:v:0",
+                "-map",
+                "0:a?",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "34",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "96k",
+                "-movflags",
+                "+faststart",
+            ])
+        );
+        assert_eq!(
+            OutputFormat::Webm.ffmpeg_args(MediaKind::Video, &custom_high),
+            string_vec(&[
+                "-map",
+                "0:v:0",
+                "-map",
+                "0:a?",
+                "-c:v",
+                "libvpx-vp9",
+                "-crf",
+                "20",
+                "-b:v",
+                "0",
+                "-c:a",
+                "libopus",
+                "-b:a",
+                "256k",
+            ])
+        );
+        assert_eq!(
+            OutputFormat::Avi.ffmpeg_args(MediaKind::Video, &custom_low),
+            string_vec(&[
+                "-map",
+                "0:v:0",
+                "-map",
+                "0:a?",
+                "-c:v",
+                "mpeg4",
+                "-q:v",
+                "12",
+                "-c:a",
+                "libmp3lame",
+                "-b:a",
+                "96k",
+            ])
+        );
+        assert_eq!(
+            OutputFormat::Gif.ffmpeg_args(MediaKind::Video, &custom_low),
+            string_vec(&[
+                "-map",
+                "0:v:0",
+                "-an",
+                "-vf",
+                "fps=6,scale='min(320,iw)':-1:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=64[p];[s1][p]paletteuse",
+                "-c:v",
+                "gif",
+                "-loop",
+                "0",
+            ])
+        );
+        assert_eq!(
+            OutputFormat::Gif.ffmpeg_args(MediaKind::Video, &custom_high),
+            string_vec(&[
+                "-map",
+                "0:v:0",
+                "-an",
+                "-vf",
+                "fps=20,scale='min(480,iw)':-1:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=256[p];[s1][p]paletteuse",
+                "-c:v",
+                "gif",
+                "-loop",
+                "0",
+            ])
+        );
+        assert_eq!(
+            OutputFormat::Mp3.ffmpeg_args(MediaKind::Audio, &custom_low),
+            string_vec(&["-vn", "-map", "0:a:0", "-c:a", "libmp3lame", "-b:a", "64k"])
+        );
+        assert_eq!(
+            OutputFormat::M4a.ffmpeg_args(MediaKind::Audio, &custom_high),
+            string_vec(&["-vn", "-map", "0:a:0", "-c:a", "aac", "-b:a", "320k"])
+        );
+        assert_eq!(
+            OutputFormat::Ogg.ffmpeg_args(MediaKind::Audio, &custom_high),
+            string_vec(&["-vn", "-map", "0:a:0", "-c:a", "libvorbis", "-q:a", "9"])
+        );
+        assert_eq!(
+            OutputFormat::Opus.ffmpeg_args(MediaKind::Audio, &custom_low),
+            string_vec(&["-vn", "-map", "0:a:0", "-c:a", "libopus", "-b:a", "48k"])
+        );
     }
 }

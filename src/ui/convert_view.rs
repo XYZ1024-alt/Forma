@@ -1,27 +1,32 @@
-use std::path::Path;
+use std::{path::Path, rc::Rc};
 
 use gpui::{
-    AnyElement, Context, Div, ElementId, FontWeight, Hsla, Stateful, Window, div, prelude::*, px,
+    AnyElement, Context, Div, ElementId, FontWeight, Hsla, MouseButton, MouseDownEvent,
+    SharedString, Stateful, Window, div, prelude::*, px,
 };
 
 use crate::{
     conversion::{BatchSummary, ConversionFailure},
     formats::{
-        AUDIO_FORMATS, IMAGE_FORMATS, MediaKind, OutputFormat, QUALITY_PRESETS, VIDEO_FORMATS,
+        AUDIO_FORMATS, GIF_WIDTH_PRESETS, GifWidthPreset, IMAGE_FORMATS, IMAGE_SCALE_PRESETS,
+        ImageScalePreset, MediaKind, OutputFormat, QUALITY_PRESETS, QualitySetting,
+        SizeControlKind, VIDEO_FORMATS, VIDEO_RESOLUTION_PRESETS, VideoResolutionPreset,
     },
 };
 
 use super::{
     AppError, AppState, ConvertFormatGroup, FormaApp, JobKind, SelectionError,
     i18n::{
-        Strings, format_batch_progress, format_completed_count, format_failed_count,
-        format_file_count, format_file_size, quality_preset_label, quality_preset_tooltip,
-        truncate_filename,
+        Language, SizeDeltaTrend, Strings, format_batch_progress, format_completed_count,
+        format_failed_count, format_file_count, format_file_size, format_size_delta,
+        quality_preset_label, quality_setting_spec, truncate_filename,
     },
     icons::{self, IconKind},
     theme::Theme,
-    widgets::{self, PillSize},
+    widgets::{self, PillSize, QualitySliderProps},
 };
+
+const MONOSPACE_FONT_FAMILY: &str = "Consolas";
 
 pub(super) fn render_convert_tab(
     app: &mut FormaApp,
@@ -202,6 +207,7 @@ pub(super) fn render_completed_view(
     let AppState::Completed {
         kind,
         summary,
+        size_totals,
         action_error,
     } = &app.state
     else {
@@ -266,6 +272,12 @@ pub(super) fn render_completed_view(
 
     let failed_count_pill =
         has_failed.then(|| format_failed_count(app.language, summary.failed.len()));
+
+    let size_comparison = size_totals
+        .filter(|_| has_succeeded)
+        .map(|(before, after)| {
+            render_size_comparison_chip(before, after, summary.succeeded.len() > 1, strings, theme)
+        });
 
     let action_bar = div()
         .w_full()
@@ -357,6 +369,7 @@ pub(super) fn render_completed_view(
                 )
             },
         )
+        .when_some(size_comparison, |card, chip| card.child(chip))
         .when(has_failed, |card| {
             card.child(render_failed_items_list(summary, strings, theme))
         })
@@ -617,8 +630,10 @@ fn render_file_queue_card(
             )
     });
 
-    let list_max_h =
-        file_queue_max_height(active_lossy_format(app.media_kind, app.selected_format).is_some());
+    let has_quality = active_lossy_format(app.media_kind, app.selected_format).is_some();
+    let has_custom_slider = has_quality && app.options.quality.custom_percent().is_some();
+    let has_size = active_size_control(app.media_kind, app.selected_format).is_some();
+    let list_max_h = file_queue_max_height(has_quality, has_custom_slider, has_size);
 
     widgets::card(theme)
         .w_full()
@@ -916,16 +931,24 @@ fn render_params_and_output_card(
     cx: &mut Context<FormaApp>,
 ) -> Div {
     let active_lossy = active_lossy_format(app.media_kind, app.selected_format);
+    let active_size = active_size_control(app.media_kind, app.selected_format);
+    let has_params = active_lossy.is_some() || active_size.is_some();
+    let label_min_w = param_label_min_width(app.language);
     let tooltip_theme = *theme;
 
-    let quality_row = active_lossy.map(|(kind, format)| {
-        div()
+    let quality_section = active_lossy.map(|(kind, format)| {
+        let is_custom_quality = matches!(app.options.quality, QualitySetting::Custom(_));
+        let quality_pills_row = div()
             .w_full()
             .flex()
             .flex_row()
             .items_center()
             .gap(px(10.0))
-            .child(widgets::section_label(strings.quality, theme))
+            .child(
+                widgets::section_label(strings.quality, theme)
+                    .min_w(px(label_min_w))
+                    .flex_shrink_0(),
+            )
             .child(
                 div()
                     .flex_1()
@@ -935,8 +958,14 @@ fn render_params_and_output_card(
                     .items_center()
                     .gap(px(5.0))
                     .children(QUALITY_PRESETS.iter().enumerate().map(|(index, &preset)| {
-                        let selected = app.options.quality == preset;
-                        let tooltip = quality_preset_tooltip(app.language, format, kind, preset);
+                        let selected = app.options.quality == QualitySetting::Preset(preset);
+                        let tooltip = quality_setting_spec(
+                            app.language,
+                            format,
+                            kind,
+                            QualitySetting::Preset(preset),
+                            app.options.gif_width,
+                        );
                         widgets::pill_button(
                             ("convert-quality", index),
                             quality_preset_label(strings, format, preset),
@@ -947,17 +976,113 @@ fn render_params_and_output_card(
                         )
                         .flex_1()
                         .justify_center()
+                        .px(px(6.0))
                         .when_some(tooltip, |button, tip| {
+                            let tip = SharedString::from(tip);
                             button.tooltip(move |_window, cx| {
-                                super::edit_view::text_tooltip(tip, tooltip_theme, cx)
+                                super::edit_view::text_tooltip(tip.clone(), tooltip_theme, cx)
                             })
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.set_convert_quality(preset, cx);
+                            this.set_convert_quality_preset(preset, cx);
                         }))
-                    })),
+                    }))
+                    .child(
+                        widgets::pill_button(
+                            "convert-quality-custom",
+                            strings.quality_custom,
+                            is_custom_quality,
+                            true,
+                            PillSize::Md,
+                            theme,
+                        )
+                        .flex_1()
+                        .justify_center()
+                        .px(px(6.0))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.select_convert_quality_custom(cx);
+                        })),
+                    ),
+            );
+
+        let custom_slider_row = if let QualitySetting::Custom(percent) = app.options.quality {
+            let live_spec = quality_setting_spec(
+                app.language,
+                format,
+                kind,
+                app.options.quality,
+                app.options.gif_width,
+            );
+            Some(
+                div()
+                    .w_full()
+                    .pl(px(label_min_w + 10.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .id("convert-quality-slider")
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, event: &MouseDownEvent, _window, cx| {
+                                    cx.stop_propagation();
+                                    this.begin_quality_slider_mouse_down(event.position, cx);
+                                }),
+                            )
+                            .child(widgets::render_quality_slider(QualitySliderProps {
+                                percent,
+                                bounds_cell: Rc::clone(&app.quality_slider_bounds),
+                                theme,
+                            })),
+                    )
+                    .child(
+                        div()
+                            .min_w(px(34.0))
+                            .flex_shrink_0()
+                            .text_right()
+                            .font_family(MONOSPACE_FONT_FAMILY)
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.accent)
+                            .whitespace_nowrap()
+                            .child(format!("{percent}%")),
+                    )
+                    .when_some(live_spec, |row, spec| {
+                        row.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(5.0))
+                                .bg(theme.surface_subtle)
+                                .border_1()
+                                .border_color(theme.border)
+                                .text_size(px(10.5))
+                                .text_color(theme.text_muted)
+                                .whitespace_nowrap()
+                                .child(spec),
+                        )
+                    }),
             )
+        } else {
+            None
+        };
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(5.0))
+            .child(quality_pills_row)
+            .when_some(custom_slider_row, |col, row| col.child(row))
     });
+
+    let size_row = active_size
+        .map(|size_kind| render_size_row(size_kind, label_min_w, app, theme, strings, cx));
 
     let (dir_label, has_custom_dir) = match app.options.output_dir.as_deref() {
         Some(dir) => (truncate_filename(&display_dir_name(dir), 36), true),
@@ -966,8 +1091,8 @@ fn render_params_and_output_card(
 
     let output_dir_row = div()
         .w_full()
-        .when(active_lossy.is_some(), |row| {
-            row.pt(px(9.0)).border_t_1().border_color(theme.border)
+        .when(has_params, |row| {
+            row.pt(px(8.0)).border_t_1().border_color(theme.border)
         })
         .flex()
         .flex_row()
@@ -1036,9 +1161,179 @@ fn render_params_and_output_card(
         .w_full()
         .flex()
         .flex_col()
-        .when(active_lossy.is_some(), |card| card.gap(px(9.0)))
-        .when_some(quality_row, |card, row| card.child(row))
+        .when(has_params, |card| card.gap(px(8.0)))
+        .when_some(quality_section, |card, section| card.child(section))
+        .when_some(size_row, |card, row| card.child(row))
         .child(output_dir_row)
+}
+
+fn render_size_row(
+    size_kind: SizeControlKind,
+    label_min_w: f32,
+    app: &FormaApp,
+    theme: &Theme,
+    strings: Strings,
+    cx: &mut Context<FormaApp>,
+) -> Div {
+    let (section_title, pills) = match size_kind {
+        SizeControlKind::ImageScale => (
+            strings.size_image,
+            render_size_pill_row(
+                "convert-size-img",
+                IMAGE_SCALE_PRESETS,
+                app.options.image_scale,
+                image_scale_label,
+                FormaApp::set_convert_image_scale,
+                theme,
+                strings,
+                cx,
+            ),
+        ),
+        SizeControlKind::VideoResolution => (
+            strings.size_video,
+            render_size_pill_row(
+                "convert-size-vid",
+                VIDEO_RESOLUTION_PRESETS,
+                app.options.video_resolution,
+                video_resolution_label,
+                FormaApp::set_convert_video_resolution,
+                theme,
+                strings,
+                cx,
+            ),
+        ),
+        SizeControlKind::GifWidth => (
+            strings.size_gif,
+            render_size_pill_row(
+                "convert-size-gif",
+                GIF_WIDTH_PRESETS,
+                app.options.gif_width,
+                gif_width_label,
+                FormaApp::set_convert_gif_width,
+                theme,
+                strings,
+                cx,
+            ),
+        ),
+    };
+
+    div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(10.0))
+        .child(
+            widgets::section_label(section_title, theme)
+                .min_w(px(label_min_w))
+                .flex_shrink_0(),
+        )
+        .child(pills)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_size_pill_row<T: Copy + PartialEq + 'static>(
+    id_prefix: &'static str,
+    presets: &[T],
+    active: T,
+    label_fn: fn(T, Strings) -> &'static str,
+    on_select: fn(&mut FormaApp, T, &mut Context<FormaApp>),
+    theme: &Theme,
+    strings: Strings,
+    cx: &mut Context<FormaApp>,
+) -> Div {
+    div()
+        .flex_1()
+        .min_w(px(0.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .children(presets.iter().enumerate().map(|(index, &preset)| {
+            let selected = active == preset;
+            widgets::pill_button(
+                (id_prefix, index),
+                label_fn(preset, strings),
+                selected,
+                true,
+                PillSize::Md,
+                theme,
+            )
+            .flex_1()
+            .justify_center()
+            .px(px(6.0))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                on_select(this, preset, cx);
+            }))
+        }))
+}
+
+fn render_size_comparison_chip(
+    before: u64,
+    after: u64,
+    is_batch: bool,
+    strings: Strings,
+    theme: &Theme,
+) -> Div {
+    let delta_badge = format_size_delta(before, after).map(|(label, trend)| {
+        let (fg, bg) = match trend {
+            SizeDeltaTrend::Smaller => (theme.success, theme.success_soft),
+            SizeDeltaTrend::Larger => (theme.warning, theme.warning_soft),
+            SizeDeltaTrend::Same => (theme.text_muted, theme.surface_subtle),
+        };
+        div()
+            .px(px(6.0))
+            .py(px(1.5))
+            .rounded(px(999.0))
+            .bg(bg)
+            .when(trend == SizeDeltaTrend::Same, |badge| {
+                badge.border_1().border_color(theme.border)
+            })
+            .font_family(MONOSPACE_FONT_FAMILY)
+            .text_size(px(10.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(fg)
+            .whitespace_nowrap()
+            .child(label)
+    });
+
+    div()
+        .max_w_full()
+        .px(px(10.0))
+        .py(px(4.5))
+        .rounded(px(7.0))
+        .bg(theme.surface_subtle)
+        .border_1()
+        .border_color(theme.border)
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(7.0))
+        .when(is_batch, |row| {
+            row.child(
+                div()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.text_muted)
+                    .whitespace_nowrap()
+                    .child(strings.size_compare_total),
+            )
+        })
+        .child(
+            div()
+                .font_family(MONOSPACE_FONT_FAMILY)
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.text)
+                .whitespace_nowrap()
+                .child(format!(
+                    "{} → {}",
+                    format_file_size(before),
+                    format_file_size(after)
+                )),
+        )
+        .when_some(delta_badge, |row, badge| row.child(badge))
 }
 
 fn render_failed_items_list(
@@ -1112,7 +1407,7 @@ fn status_icon_badge(kind: IconKind, fg: Hsla, bg: Hsla, border: Hsla) -> Div {
         .child(icons::icon(kind, 20.0, fg))
 }
 
-fn status_pill(text: impl Into<gpui::SharedString>, fg: Hsla, bg: Hsla) -> Div {
+fn status_pill(text: impl Into<SharedString>, fg: Hsla, bg: Hsla) -> Div {
     div()
         .px(px(8.0))
         .py(px(2.0))
@@ -1170,6 +1465,40 @@ fn compact_action_button(
         .child(label)
 }
 
+fn image_scale_label(preset: ImageScalePreset, strings: Strings) -> &'static str {
+    match preset {
+        ImageScalePreset::Original => strings.size_original_image,
+        ImageScalePreset::P75 => strings.size_75,
+        ImageScalePreset::P50 => strings.size_50,
+        ImageScalePreset::P25 => strings.size_25,
+    }
+}
+
+fn video_resolution_label(preset: VideoResolutionPreset, strings: Strings) -> &'static str {
+    match preset {
+        VideoResolutionPreset::Original => strings.size_original_video,
+        VideoResolutionPreset::P1080 => strings.size_1080p,
+        VideoResolutionPreset::P720 => strings.size_720p,
+        VideoResolutionPreset::P480 => strings.size_480p,
+    }
+}
+
+fn gif_width_label(preset: GifWidthPreset, strings: Strings) -> &'static str {
+    match preset {
+        GifWidthPreset::Auto => strings.size_auto,
+        GifWidthPreset::W720 => strings.size_720px,
+        GifWidthPreset::W480 => strings.size_480px,
+        GifWidthPreset::W360 => strings.size_360px,
+    }
+}
+
+const fn param_label_min_width(language: Language) -> f32 {
+    match language {
+        Language::ZhCn => 48.0,
+        Language::En => 62.0,
+    }
+}
+
 fn active_lossy_format(
     media_kind: Option<MediaKind>,
     format: Option<OutputFormat>,
@@ -1179,8 +1508,23 @@ fn active_lossy_format(
         .filter(|(kind, fmt)| fmt.supports_quality(*kind))
 }
 
-const fn file_queue_max_height(has_quality_row: bool) -> f32 {
-    if has_quality_row { 152.0 } else { 180.0 }
+fn active_size_control(
+    media_kind: Option<MediaKind>,
+    format: Option<OutputFormat>,
+) -> Option<SizeControlKind> {
+    media_kind
+        .zip(format)
+        .and_then(|(kind, fmt)| fmt.size_control_kind(kind))
+}
+
+const fn file_queue_max_height(has_quality: bool, has_custom_slider: bool, has_size: bool) -> f32 {
+    let show_slider = has_quality && has_custom_slider;
+    match (has_quality, show_slider, has_size) {
+        (false, _, false) => 180.0,
+        (true, false, false) | (false, _, true) => 146.0,
+        (true, true, false) | (true, false, true) => 116.0,
+        (true, true, true) => 86.0,
+    }
 }
 
 fn display_file_name(path: &Path) -> String {
@@ -1223,11 +1567,16 @@ fn progress_percent(progress: Option<f32>) -> Option<u32> {
 mod tests {
     use std::path::Path;
 
-    use crate::formats::{MediaKind, OutputFormat};
+    use crate::formats::{
+        GifWidthPreset, ImageScalePreset, MediaKind, OutputFormat, SizeControlKind,
+        VideoResolutionPreset,
+    };
 
     use super::{
-        active_lossy_format, display_dir_name, display_file_name, file_queue_max_height,
-        progress_percent,
+        super::i18n::{Language, strings_for},
+        active_lossy_format, active_size_control, display_dir_name, display_file_name,
+        file_queue_max_height, gif_width_label, image_scale_label, progress_percent,
+        video_resolution_label,
     };
 
     #[test]
@@ -1275,6 +1624,10 @@ mod tests {
             Some((MediaKind::Video, OutputFormat::Gif))
         );
         assert_eq!(
+            active_lossy_format(Some(MediaKind::Video), Some(OutputFormat::Mp3)),
+            Some((MediaKind::Video, OutputFormat::Mp3))
+        );
+        assert_eq!(
             active_lossy_format(Some(MediaKind::Video), Some(OutputFormat::Wav)),
             None
         );
@@ -1283,16 +1636,159 @@ mod tests {
             Some((MediaKind::Audio, OutputFormat::Mp3))
         );
         assert_eq!(
+            active_lossy_format(Some(MediaKind::Audio), Some(OutputFormat::M4a)),
+            Some((MediaKind::Audio, OutputFormat::M4a))
+        );
+        assert_eq!(
+            active_lossy_format(Some(MediaKind::Audio), Some(OutputFormat::Ogg)),
+            Some((MediaKind::Audio, OutputFormat::Ogg))
+        );
+        assert_eq!(
+            active_lossy_format(Some(MediaKind::Audio), Some(OutputFormat::Opus)),
+            Some((MediaKind::Audio, OutputFormat::Opus))
+        );
+        assert_eq!(
             active_lossy_format(Some(MediaKind::Audio), Some(OutputFormat::Flac)),
             None
         );
     }
 
     #[test]
-    fn file_queue_gets_more_height_when_quality_row_is_hidden() {
-        assert!(file_queue_max_height(false) > file_queue_max_height(true));
-        assert_eq!(file_queue_max_height(false), 180.0);
-        assert_eq!(file_queue_max_height(true), 152.0);
+    fn detects_active_size_control_and_smart_visibility_matrix() {
+        // Unselected -> neither quality nor size
+        assert_eq!(active_size_control(None, None), None);
+        assert_eq!(active_size_control(Some(MediaKind::Image), None), None);
+
+        // Lossless images & static GIF -> Size (ImageScale) only
+        for fmt in [
+            OutputFormat::Png,
+            OutputFormat::Bmp,
+            OutputFormat::Tiff,
+            OutputFormat::Gif,
+        ] {
+            assert_eq!(active_lossy_format(Some(MediaKind::Image), Some(fmt)), None);
+            assert_eq!(
+                active_size_control(Some(MediaKind::Image), Some(fmt)),
+                Some(SizeControlKind::ImageScale)
+            );
+        }
+
+        // Lossy images -> both Quality and Size (ImageScale)
+        for fmt in [OutputFormat::Jpg, OutputFormat::Webp] {
+            assert!(active_lossy_format(Some(MediaKind::Image), Some(fmt)).is_some());
+            assert_eq!(
+                active_size_control(Some(MediaKind::Image), Some(fmt)),
+                Some(SizeControlKind::ImageScale)
+            );
+        }
+
+        // Videos -> both Quality and Size (VideoResolution)
+        for fmt in [
+            OutputFormat::Mp4,
+            OutputFormat::Mkv,
+            OutputFormat::Webm,
+            OutputFormat::Mov,
+            OutputFormat::Avi,
+        ] {
+            assert!(active_lossy_format(Some(MediaKind::Video), Some(fmt)).is_some());
+            assert_eq!(
+                active_size_control(Some(MediaKind::Video), Some(fmt)),
+                Some(SizeControlKind::VideoResolution)
+            );
+        }
+
+        // Video -> animated GIF -> both Quality and Size (GifWidth)
+        assert!(active_lossy_format(Some(MediaKind::Video), Some(OutputFormat::Gif)).is_some());
+        assert_eq!(
+            active_size_control(Some(MediaKind::Video), Some(OutputFormat::Gif)),
+            Some(SizeControlKind::GifWidth)
+        );
+
+        // Lossy audio (direct or extracted from video) -> Quality only
+        for kind in [MediaKind::Audio, MediaKind::Video] {
+            for fmt in [
+                OutputFormat::Mp3,
+                OutputFormat::M4a,
+                OutputFormat::Ogg,
+                OutputFormat::Opus,
+            ] {
+                assert!(active_lossy_format(Some(kind), Some(fmt)).is_some());
+                assert_eq!(active_size_control(Some(kind), Some(fmt)), None);
+            }
+        }
+
+        // Lossless audio (direct or extracted from video) -> neither
+        for kind in [MediaKind::Audio, MediaKind::Video] {
+            for fmt in [OutputFormat::Wav, OutputFormat::Flac] {
+                assert_eq!(active_lossy_format(Some(kind), Some(fmt)), None);
+                assert_eq!(active_size_control(Some(kind), Some(fmt)), None);
+            }
+        }
+    }
+
+    #[test]
+    fn file_queue_max_height_scales_cleanly_with_active_param_rows() {
+        // 0 rows
+        assert_eq!(file_queue_max_height(false, false, false), 180.0);
+        // Slider flag ignored when quality row is hidden
+        assert_eq!(file_queue_max_height(false, true, false), 180.0);
+        assert_eq!(file_queue_max_height(false, true, true), 146.0);
+        // 1 row (quality only or size only)
+        assert_eq!(file_queue_max_height(true, false, false), 146.0);
+        assert_eq!(file_queue_max_height(false, false, true), 146.0);
+        // 1 row + custom slider, or 2 rows (quality + size)
+        assert_eq!(file_queue_max_height(true, true, false), 116.0);
+        assert_eq!(file_queue_max_height(true, false, true), 116.0);
+        // 2 rows + custom slider (tightest budget inside 580x552)
+        assert_eq!(file_queue_max_height(true, true, true), 86.0);
+
+        assert!(
+            file_queue_max_height(false, false, false) > file_queue_max_height(true, false, false)
+        );
+        assert!(
+            file_queue_max_height(true, false, false) > file_queue_max_height(true, false, true)
+        );
+        assert!(file_queue_max_height(true, false, true) > file_queue_max_height(true, true, true));
+    }
+
+    #[test]
+    fn maps_size_preset_labels_for_both_languages() {
+        let zh = strings_for(Language::ZhCn);
+        assert_eq!(image_scale_label(ImageScalePreset::Original, zh), "原图");
+        assert_eq!(image_scale_label(ImageScalePreset::P75, zh), "75%");
+        assert_eq!(image_scale_label(ImageScalePreset::P50, zh), "50%");
+        assert_eq!(image_scale_label(ImageScalePreset::P25, zh), "25%");
+        assert_eq!(
+            video_resolution_label(VideoResolutionPreset::Original, zh),
+            "原尺寸"
+        );
+        assert_eq!(
+            video_resolution_label(VideoResolutionPreset::P1080, zh),
+            "1080p"
+        );
+        assert_eq!(
+            video_resolution_label(VideoResolutionPreset::P720, zh),
+            "720p"
+        );
+        assert_eq!(
+            video_resolution_label(VideoResolutionPreset::P480, zh),
+            "480p"
+        );
+        assert_eq!(gif_width_label(GifWidthPreset::Auto, zh), "自动");
+        assert_eq!(gif_width_label(GifWidthPreset::W720, zh), "720px");
+        assert_eq!(gif_width_label(GifWidthPreset::W480, zh), "480px");
+        assert_eq!(gif_width_label(GifWidthPreset::W360, zh), "360px");
+
+        let en = strings_for(Language::En);
+        assert_eq!(
+            image_scale_label(ImageScalePreset::Original, en),
+            "Original"
+        );
+        assert_eq!(
+            video_resolution_label(VideoResolutionPreset::Original, en),
+            "Original"
+        );
+        assert_eq!(gif_width_label(GifWidthPreset::Auto, en), "Auto");
     }
 
     #[test]

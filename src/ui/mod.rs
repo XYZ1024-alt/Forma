@@ -34,8 +34,9 @@ use crate::{
         ConversionItem, VideoEditRequest, spawn_conversion, spawn_video_edit,
     },
     formats::{
-        ConversionOptions, MediaKind, OutputFormat, QualityPreset, SUPPORTED_EXTENSIONS,
-        VIDEO_EXTENSIONS, VIDEO_FORMATS, available_output_formats, detect_media_kind,
+        ConversionOptions, DEFAULT_CUSTOM_QUALITY, GifWidthPreset, ImageScalePreset, MediaKind,
+        OutputFormat, QualityPreset, QualitySetting, SUPPORTED_EXTENSIONS, VIDEO_EXTENSIONS,
+        VIDEO_FORMATS, VideoResolutionPreset, available_output_formats, detect_media_kind,
         detect_video_format,
     },
     notify::UiNotifier,
@@ -56,7 +57,8 @@ use self::{
     icons::{IconKind, icon},
     theme::{Theme, ThemeMode},
     widgets::{
-        TimelineHitZone, dropzone_overlay, icon_button, timeline_hit_zone, timeline_ratio_for_x,
+        TimelineHitZone, dropzone_overlay, icon_button, quality_percent_for_x, timeline_hit_zone,
+        timeline_ratio_for_x,
     },
 };
 
@@ -113,6 +115,7 @@ pub(super) enum AppState {
     Completed {
         kind: JobKind,
         summary: BatchSummary,
+        size_totals: Option<(u64, u64)>,
         action_error: Option<String>,
     },
     Error(AppError),
@@ -134,6 +137,7 @@ pub(super) enum ActiveSliderDrag {
         initial_end: f64,
     },
     Volume,
+    ConvertQuality,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,6 +168,8 @@ pub(super) struct FormaApp {
     pub(super) selected_format: Option<OutputFormat>,
     pub(super) convert_video_group: ConvertFormatGroup,
     pub(super) options: ConversionOptions,
+    pub(super) custom_quality_percent: u8,
+    pub(super) quality_slider_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub(super) edit_file: Option<PathBuf>,
     pub(super) edit_file_size: Option<u64>,
     pub(super) edit_metadata: Option<VideoMetadata>,
@@ -356,6 +362,8 @@ impl FormaApp {
             selected_format: None,
             convert_video_group: ConvertFormatGroup::Video,
             options: ConversionOptions::default(),
+            custom_quality_percent: DEFAULT_CUSTOM_QUALITY,
+            quality_slider_bounds: Rc::new(Cell::new(Bounds::default())),
             edit_file: None,
             edit_file_size: None,
             edit_metadata: None,
@@ -1058,6 +1066,26 @@ impl FormaApp {
             ActiveSliderDrag::Volume => {
                 self.apply_volume_from_x(position.x, cx);
             }
+            ActiveSliderDrag::ConvertQuality => {
+                self.apply_quality_from_x(position.x, cx);
+            }
+        }
+    }
+
+    fn apply_quality_from_x(&mut self, x: Pixels, cx: &mut Context<Self>) {
+        if matches!(self.state, AppState::Running(_)) {
+            return;
+        }
+        let bounds = self.quality_slider_bounds.get();
+        if bounds.size.width <= px(0.0) {
+            return;
+        }
+        let percent = quality_percent_for_x(bounds, x);
+        let next_quality = QualitySetting::custom(percent);
+        if self.custom_quality_percent != percent || self.options.quality != next_quality {
+            self.custom_quality_percent = percent;
+            self.options.quality = next_quality;
+            cx.notify();
         }
     }
 
@@ -1105,7 +1133,7 @@ impl FormaApp {
                     self.dispatch_thumbnail_extract(ThumbnailSlot::Start, start_secs, duration);
                     self.dispatch_thumbnail_extract(ThumbnailSlot::End, end_secs, duration);
                 }
-                ActiveSliderDrag::Volume => {}
+                ActiveSliderDrag::Volume | ActiveSliderDrag::ConvertQuality => {}
             }
         }
         cx.notify();
@@ -1320,11 +1348,67 @@ impl FormaApp {
         cx.notify();
     }
 
-    pub(super) fn set_convert_quality(&mut self, quality: QualityPreset, cx: &mut Context<Self>) {
+    pub(super) fn set_convert_quality_preset(
+        &mut self,
+        preset: QualityPreset,
+        cx: &mut Context<Self>,
+    ) {
         if matches!(self.state, AppState::Running(_)) {
             return;
         }
-        self.options.quality = quality;
+        self.options.quality = QualitySetting::Preset(preset);
+        cx.notify();
+    }
+
+    pub(super) fn select_convert_quality_custom(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.state, AppState::Running(_)) {
+            return;
+        }
+        self.options.quality = QualitySetting::custom(self.custom_quality_percent);
+        cx.notify();
+    }
+
+    pub(super) fn begin_quality_slider_mouse_down(
+        &mut self,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(self.state, AppState::Running(_)) {
+            return;
+        }
+        self.active_drag = Some(ActiveSliderDrag::ConvertQuality);
+        self.apply_quality_from_x(position.x, cx);
+    }
+
+    pub(super) fn set_convert_image_scale(
+        &mut self,
+        scale: ImageScalePreset,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(self.state, AppState::Running(_)) {
+            return;
+        }
+        self.options.image_scale = scale;
+        cx.notify();
+    }
+
+    pub(super) fn set_convert_video_resolution(
+        &mut self,
+        resolution: VideoResolutionPreset,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(self.state, AppState::Running(_)) {
+            return;
+        }
+        self.options.video_resolution = resolution;
+        cx.notify();
+    }
+
+    pub(super) fn set_convert_gif_width(&mut self, width: GifWidthPreset, cx: &mut Context<Self>) {
+        if matches!(self.state, AppState::Running(_)) {
+            return;
+        }
+        self.options.gif_width = width;
         cx.notify();
     }
 
@@ -1386,6 +1470,7 @@ impl FormaApp {
         if self.selected_files.is_empty() {
             return;
         }
+        self.active_drag = None;
 
         let items: Vec<_> = self
             .selected_files
@@ -1435,6 +1520,7 @@ impl FormaApp {
             kind,
             summary,
             action_error,
+            ..
         } = &mut self.state
         else {
             return;
@@ -2270,14 +2356,31 @@ pub(super) fn validate_edit_video_paths(paths: Vec<PathBuf>) -> Result<PathBuf, 
     Ok(path)
 }
 
+fn compute_size_totals(succeeded: &[(PathBuf, PathBuf)]) -> Option<(u64, u64)> {
+    if succeeded.is_empty() {
+        return None;
+    }
+    let mut total_before = 0_u64;
+    let mut total_after = 0_u64;
+    for (input, output) in succeeded {
+        let before = std::fs::metadata(input).ok()?.len();
+        let after = std::fs::metadata(output).ok()?.len();
+        total_before = total_before.saturating_add(before);
+        total_after = total_after.saturating_add(after);
+    }
+    (total_before > 0).then_some((total_before, total_after))
+}
+
 pub(super) fn resolve_completed_state(kind: JobKind, mut summary: BatchSummary) -> AppState {
     if !summary.cancelled && summary.succeeded.is_empty() && summary.failed.len() == 1 {
         let (_, failure) = summary.failed.remove(0);
         AppState::Error(AppError::Conversion(failure))
     } else {
+        let size_totals = compute_size_totals(&summary.succeeded);
         AppState::Completed {
             kind,
             summary,
+            size_totals,
             action_error: None,
         }
     }
@@ -2304,8 +2407,12 @@ mod tests {
         }
 
         fn create_file(&self, name: &str) -> PathBuf {
+            self.create_file_with_bytes(name, b"test")
+        }
+
+        fn create_file_with_bytes(&self, name: &str, bytes: &[u8]) -> PathBuf {
             let path = self.root.join(name);
-            std::fs::write(&path, b"test").expect("failed to create temp test file");
+            std::fs::write(&path, bytes).expect("failed to create temp test file");
             path
         }
 
@@ -2474,6 +2581,8 @@ mod tests {
             resolve_completed_state(JobKind::Convert, partial),
             AppState::Completed {
                 kind: JobKind::Convert,
+                size_totals: None,
+                action_error: None,
                 ..
             }
         ));
@@ -2488,6 +2597,75 @@ mod tests {
             resolve_completed_state(JobKind::VideoEdit, cancelled),
             AppState::Completed {
                 kind: JobKind::VideoEdit,
+                size_totals: None,
+                action_error: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn computes_size_totals_and_attaches_to_completed_state() {
+        let dir = TempTestDir::new("size-totals");
+        let input_a = dir.create_file_with_bytes("a.png", &[1_u8; 1_200]);
+        let output_a = dir.create_file_with_bytes("a_converted.jpg", &[2_u8; 400]);
+        let input_b = dir.create_file_with_bytes("b.png", &[3_u8; 800]);
+        let output_b = dir.create_file_with_bytes("b_converted.jpg", &[4_u8; 350]);
+        let empty_in = dir.create_file_with_bytes("empty.png", &[]);
+        let empty_out = dir.create_file_with_bytes("empty_converted.jpg", &[]);
+        let missing = dir.root.join("missing.jpg");
+
+        assert_eq!(compute_size_totals(&[]), None);
+        assert_eq!(
+            compute_size_totals(&[(input_a.clone(), output_a.clone())]),
+            Some((1_200, 400))
+        );
+        assert_eq!(
+            compute_size_totals(&[
+                (input_a.clone(), output_a.clone()),
+                (input_b.clone(), output_b.clone()),
+            ]),
+            Some((2_000, 750))
+        );
+        assert_eq!(
+            compute_size_totals(&[(input_a.clone(), missing.clone())]),
+            None
+        );
+        assert_eq!(compute_size_totals(&[(missing, output_a.clone())]), None);
+        assert_eq!(compute_size_totals(&[(empty_in, output_a.clone())]), None);
+        assert_eq!(
+            compute_size_totals(&[(input_a.clone(), empty_out)]),
+            Some((1_200, 0))
+        );
+
+        let batch = BatchSummary {
+            total: 2,
+            succeeded: vec![(input_a.clone(), output_a.clone()), (input_b, output_b)],
+            failed: Vec::new(),
+            cancelled: false,
+        };
+        assert!(matches!(
+            resolve_completed_state(JobKind::Convert, batch),
+            AppState::Completed {
+                kind: JobKind::Convert,
+                size_totals: Some((2_000, 750)),
+                action_error: None,
+                ..
+            }
+        ));
+
+        let edited = BatchSummary {
+            total: 1,
+            succeeded: vec![(input_a, output_a)],
+            failed: Vec::new(),
+            cancelled: false,
+        };
+        assert!(matches!(
+            resolve_completed_state(JobKind::VideoEdit, edited),
+            AppState::Completed {
+                kind: JobKind::VideoEdit,
+                size_totals: Some((1_200, 400)),
+                action_error: None,
                 ..
             }
         ));

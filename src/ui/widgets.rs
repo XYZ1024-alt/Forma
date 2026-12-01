@@ -9,7 +9,7 @@ use gpui::{
 };
 
 use crate::{
-    formats::MediaKind,
+    formats::{MAX_CUSTOM_QUALITY, MIN_CUSTOM_QUALITY, MediaKind},
     video_edit::{CropRatio, Rotation, format_timestamp},
 };
 
@@ -28,6 +28,11 @@ const TIMELINE_HANDLE_HIT_HALF_PX: f32 = 8.0;
 const VOLUME_SLIDER_HEIGHT_PX: f32 = 22.0;
 const VOLUME_TRACK_HEIGHT_PX: f32 = 5.0;
 const VOLUME_THUMB_RADIUS_PX: f32 = 5.5;
+
+const QUALITY_SLIDER_HEIGHT_PX: f32 = 22.0;
+const QUALITY_TRACK_HEIGHT_PX: f32 = 5.0;
+const QUALITY_THUMB_RADIUS_PX: f32 = 5.5;
+const QUALITY_LANDMARK_PERCENTS: [u8; 3] = [50, 75, 90];
 
 const MONOSPACE_FONT_FAMILY: &str = "Consolas";
 
@@ -49,6 +54,12 @@ pub struct VolumeSliderProps<'a> {
     pub volume_percent: u16,
     pub muted: bool,
     pub enabled: bool,
+    pub bounds_cell: Rc<Cell<Bounds<Pixels>>>,
+    pub theme: &'a Theme,
+}
+
+pub struct QualitySliderProps<'a> {
+    pub percent: u8,
     pub bounds_cell: Rc<Cell<Bounds<Pixels>>>,
     pub theme: &'a Theme,
 }
@@ -958,6 +969,155 @@ pub fn render_volume_slider(props: VolumeSliderProps<'_>) -> AnyElement {
     }
 }
 
+pub fn render_quality_slider(props: QualitySliderProps<'_>) -> AnyElement {
+    let clamped_percent = props.percent.clamp(MIN_CUSTOM_QUALITY, MAX_CUSTOM_QUALITY);
+    let bounds_cell = props.bounds_cell;
+    let theme = *props.theme;
+
+    canvas(
+        move |bounds, _window, _cx| {
+            bounds_cell.set(bounds);
+        },
+        move |bounds, _state, window, _cx| {
+            let (track_left, track_w) = quality_track_span(bounds);
+            let height = f32::from(bounds.size.height);
+            if track_w <= 1.0 || height <= 1.0 {
+                return;
+            }
+
+            let center_y = f32::from(bounds.origin.y) + height * 0.5;
+            let track_y = center_y - QUALITY_TRACK_HEIGHT_PX * 0.5;
+            let track_radius = px(QUALITY_TRACK_HEIGHT_PX * 0.5);
+            let ratio = quality_ratio(clamped_percent);
+            let thumb_x = track_left + track_w * ratio;
+
+            // Background track well
+            window.paint_quad(quad(
+                Bounds::new(
+                    point(px(track_left), px(track_y)),
+                    size(px(track_w), px(QUALITY_TRACK_HEIGHT_PX)),
+                ),
+                Corners::all(track_radius),
+                theme.surface_subtle,
+                Edges::all(px(1.0)),
+                theme.border.opacity(0.9),
+                BorderStyle::Solid,
+            ));
+
+            // Subtle landmark notches at 50% (Compact), 75% (Balanced), and 90% (High)
+            for landmark in QUALITY_LANDMARK_PERCENTS {
+                let notch_x = track_left + track_w * quality_ratio(landmark);
+                let notch_color = if clamped_percent == landmark {
+                    theme.accent.opacity(0.90)
+                } else if clamped_percent > landmark {
+                    theme.accent.opacity(0.45)
+                } else {
+                    theme
+                        .border_strong
+                        .opacity(if theme.is_dark { 0.85 } else { 0.90 })
+                };
+                window.paint_quad(quad(
+                    Bounds::new(
+                        point(px(notch_x - 0.75), px(center_y - 5.0)),
+                        size(px(1.5), px(10.0)),
+                    ),
+                    Corners::all(px(0.75)),
+                    notch_color,
+                    Edges::all(Pixels::ZERO),
+                    transparent_black(),
+                    BorderStyle::Solid,
+                ));
+            }
+
+            // Glowing accent filled track from MIN_CUSTOM_QUALITY (10%) to percent
+            let fill_w = (thumb_x - track_left).max(0.0);
+            if fill_w > 0.5 {
+                let fill_bounds = Bounds::new(
+                    point(px(track_left), px(track_y)),
+                    size(px(fill_w), px(QUALITY_TRACK_HEIGHT_PX)),
+                );
+                let fill_radii = Corners::all(track_radius);
+                window.paint_shadows(
+                    fill_bounds,
+                    fill_radii,
+                    &[BoxShadow {
+                        color: theme
+                            .accent
+                            .opacity(if theme.is_dark { 0.36 } else { 0.22 }),
+                        offset: point(px(0.0), px(0.0)),
+                        blur_radius: px(6.0),
+                        spread_radius: px(0.5),
+                    }],
+                );
+                window.paint_quad(quad(
+                    fill_bounds,
+                    fill_radii,
+                    linear_gradient(
+                        90.0,
+                        linear_color_stop(theme.accent, 0.0),
+                        linear_color_stop(theme.accent_hover, 1.0),
+                    ),
+                    Edges::all(Pixels::ZERO),
+                    transparent_black(),
+                    BorderStyle::Solid,
+                ));
+            }
+
+            // Elevated circular thumb with crisp accent ring
+            let thumb_diameter = QUALITY_THUMB_RADIUS_PX * 2.0;
+            let thumb_bounds = Bounds::new(
+                point(
+                    px(thumb_x - QUALITY_THUMB_RADIUS_PX),
+                    px(center_y - QUALITY_THUMB_RADIUS_PX),
+                ),
+                size(px(thumb_diameter), px(thumb_diameter)),
+            );
+            let thumb_radii = Corners::all(px(QUALITY_THUMB_RADIUS_PX));
+
+            window.paint_shadows(
+                thumb_bounds,
+                thumb_radii,
+                &[BoxShadow {
+                    color: black().opacity(if theme.is_dark { 0.45 } else { 0.20 }),
+                    offset: point(px(0.0), px(1.5)),
+                    blur_radius: px(4.0),
+                    spread_radius: px(0.0),
+                }],
+            );
+
+            window.paint_quad(quad(
+                thumb_bounds,
+                thumb_radii,
+                theme.accent_fg,
+                Edges::all(px(2.0)),
+                theme.accent,
+                BorderStyle::Solid,
+            ));
+        },
+    )
+    .w_full()
+    .h(px(QUALITY_SLIDER_HEIGHT_PX))
+    .cursor_pointer()
+    .into_any_element()
+}
+
+pub fn quality_percent_for_x(bounds: Bounds<Pixels>, x: Pixels) -> u8 {
+    let (track_left, track_width) = quality_track_span(bounds);
+    if !track_width.is_finite() || track_width <= 0.0 {
+        return MIN_CUSTOM_QUALITY;
+    }
+    let x_val = f32::from(x);
+    if !x_val.is_finite() {
+        return MIN_CUSTOM_QUALITY;
+    }
+    let ratio =
+        ((f64::from(x_val) - f64::from(track_left)) / f64::from(track_width)).clamp(0.0, 1.0);
+    let span = f64::from(MAX_CUSTOM_QUALITY - MIN_CUSTOM_QUALITY);
+    (f64::from(MIN_CUSTOM_QUALITY) + ratio * span)
+        .round()
+        .clamp(f64::from(MIN_CUSTOM_QUALITY), f64::from(MAX_CUSTOM_QUALITY)) as u8
+}
+
 pub fn timeline_ratio_for_x(bounds: Bounds<Pixels>, x: Pixels) -> f64 {
     let (track_left, track_width) = timeline_track_span(bounds);
     if !track_width.is_finite() || track_width <= 0.0 {
@@ -1812,6 +1972,28 @@ fn timeline_track_span(bounds: Bounds<Pixels>) -> (f32, f32) {
     }
 }
 
+fn quality_track_span(bounds: Bounds<Pixels>) -> (f32, f32) {
+    let origin_x = f32::from(bounds.origin.x);
+    let width = f32::from(bounds.size.width);
+    if !origin_x.is_finite() || !width.is_finite() || width <= 0.0 {
+        return (origin_x, 0.0);
+    }
+    if width <= QUALITY_THUMB_RADIUS_PX * 2.0 + 1.0 {
+        (origin_x, width)
+    } else {
+        (
+            origin_x + QUALITY_THUMB_RADIUS_PX,
+            width - QUALITY_THUMB_RADIUS_PX * 2.0,
+        )
+    }
+}
+
+fn quality_ratio(percent: u8) -> f32 {
+    let clamped = percent.clamp(MIN_CUSTOM_QUALITY, MAX_CUSTOM_QUALITY);
+    let span = f32::from(MAX_CUSTOM_QUALITY - MIN_CUSTOM_QUALITY);
+    (f32::from(clamped - MIN_CUSTOM_QUALITY) / span).clamp(0.0, 1.0)
+}
+
 fn normalized_trim_ratios(duration_secs: f64, start_secs: f64, end_secs: f64) -> (f64, f64) {
     if !duration_secs.is_finite() || duration_secs <= 0.0 {
         return (0.0, 1.0);
@@ -1893,11 +2075,15 @@ fn shift_lightness(color: Hsla, delta: f32) -> Hsla {
 mod tests {
     use gpui::{Bounds, point, px, size};
 
-    use crate::video_edit::{CropRatio, Rotation};
+    use crate::{
+        formats::{MAX_CUSTOM_QUALITY, MIN_CUSTOM_QUALITY},
+        video_edit::{CropRatio, Rotation},
+    };
 
     use super::{
-        TIMELINE_TRACK_INSET_PX, TimelineHitZone, compute_crop_preview_rects,
-        normalized_trim_ratios, timeline_hit_zone, timeline_ratio_for_x,
+        QUALITY_THUMB_RADIUS_PX, TIMELINE_TRACK_INSET_PX, TimelineHitZone,
+        compute_crop_preview_rects, normalized_trim_ratios, quality_percent_for_x,
+        timeline_hit_zone, timeline_ratio_for_x,
     };
 
     fn assert_close_f32(actual: f32, expected: f32) {
@@ -2076,5 +2262,55 @@ mod tests {
         let (s, e) = normalized_trim_ratios(10.0, 8.0, 3.0);
         assert_close_f64(s, 0.8);
         assert_close_f64(e, 0.8);
+    }
+
+    #[test]
+    fn quality_percent_for_x_maps_landmarks_and_clamps_cleanly() {
+        let bounds = Bounds::new(
+            point(px(20.0), px(4.0)),
+            size(px(180.0 + QUALITY_THUMB_RADIUS_PX * 2.0), px(22.0)),
+        );
+        let track_left = 20.0 + QUALITY_THUMB_RADIUS_PX;
+
+        // Left of track and left edge clamp to MIN_CUSTOM_QUALITY (10%)
+        assert_eq!(quality_percent_for_x(bounds, px(0.0)), MIN_CUSTOM_QUALITY);
+        assert_eq!(quality_percent_for_x(bounds, px(20.0)), MIN_CUSTOM_QUALITY);
+        assert_eq!(
+            quality_percent_for_x(bounds, px(track_left)),
+            MIN_CUSTOM_QUALITY
+        );
+
+        // Exact landmarks and midpoint across the 90-point span (180px => 2px per 1%)
+        assert_eq!(quality_percent_for_x(bounds, px(track_left + 80.0)), 50);
+        assert_eq!(quality_percent_for_x(bounds, px(track_left + 90.0)), 55);
+        assert_eq!(quality_percent_for_x(bounds, px(track_left + 130.0)), 75);
+        assert_eq!(quality_percent_for_x(bounds, px(track_left + 160.0)), 90);
+
+        // Right edge and beyond clamp to MAX_CUSTOM_QUALITY (100%)
+        assert_eq!(
+            quality_percent_for_x(bounds, px(track_left + 180.0)),
+            MAX_CUSTOM_QUALITY
+        );
+        assert_eq!(
+            quality_percent_for_x(bounds, px(track_left + 300.0)),
+            MAX_CUSTOM_QUALITY
+        );
+
+        // Degenerate or non-finite inputs fall back safely to MIN_CUSTOM_QUALITY
+        let zero_bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(0.0), px(22.0)));
+        assert_eq!(
+            quality_percent_for_x(zero_bounds, px(50.0)),
+            MIN_CUSTOM_QUALITY
+        );
+        assert_eq!(
+            quality_percent_for_x(bounds, px(f32::NAN)),
+            MIN_CUSTOM_QUALITY
+        );
+
+        // Very narrow bounds use full width without negative span
+        let narrow = Bounds::new(point(px(10.0), px(0.0)), size(px(10.0), px(22.0)));
+        assert_eq!(quality_percent_for_x(narrow, px(10.0)), MIN_CUSTOM_QUALITY);
+        assert_eq!(quality_percent_for_x(narrow, px(15.0)), 55);
+        assert_eq!(quality_percent_for_x(narrow, px(20.0)), MAX_CUSTOM_QUALITY);
     }
 }
