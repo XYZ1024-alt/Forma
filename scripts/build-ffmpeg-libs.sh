@@ -1158,9 +1158,13 @@ build_vpx() {
 
   if [[ "$TARGET_KIND" == "windows-msvc" ]]; then
     # Omitting --enable-static-msvcrt selects dynamic release CRT (/MD -> vpxmd.lib).
+    # Do NOT pass --enable-external-build explicitly: doing so makes configure's
+    # check_cmd() succeed unconditionally and append GCC -O3 to CFLAGS, which
+    # gen_msvs_vcxproj.sh rejects. With CC unset, x86_64-win64-vs17 enables
+    # CONFIG_EXTERNAL_BUILD + CONFIG_MSVS automatically after toolchain checks.
     (
       cd "$bld"
-      "${src}/configure" \
+      env -u CC -u CXX -u CFLAGS -u CXXFLAGS "${src}/configure" \
         --target=x86_64-win64-vs17 \
         --enable-static \
         --disable-shared \
@@ -1174,7 +1178,6 @@ build_vpx() {
         --enable-vp9-highbitdepth \
         --enable-pic \
         --disable-dependency-tracking \
-        --enable-external-build \
         --as=nasm
       make dist
       local msbuild_args=(
