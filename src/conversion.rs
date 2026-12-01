@@ -21,7 +21,11 @@ use ffmpeg_sidecar::{
 
 use crate::{
     embedded,
-    formats::{ConversionOptions, MediaKind, OutputFormat, publish_output, temporary_output_path},
+    formats::{
+        ConversionOptions, MediaKind, OutputFormat, publish_output_with_suffix,
+        temporary_output_path,
+    },
+    video_edit::{BuiltFfmpegArgs, VideoEditSettings, VideoMetadata},
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +39,13 @@ pub struct BatchConversionRequest {
     pub items: Vec<ConversionItem>,
     pub format: OutputFormat,
     pub options: ConversionOptions,
+}
+
+#[derive(Debug, Clone)]
+pub struct VideoEditRequest {
+    pub input: PathBuf,
+    pub metadata: VideoMetadata,
+    pub settings: VideoEditSettings,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,9 +111,25 @@ enum FileOutcome {
     Cancelled,
 }
 
-struct WorkerContext<'a> {
+struct WorkerChannels {
+    event_tx: Sender<ConversionEvent>,
+    cancel_requested: Arc<AtomicBool>,
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
+    active_watchdog: Arc<Mutex<Option<Sender<WatchdogCommand>>>>,
+}
+
+struct FileJob<'a> {
+    input: &'a Path,
     format: OutputFormat,
-    options: &'a ConversionOptions,
+    output_dir: Option<&'a Path>,
+    suffix_tag: &'static str,
+    pre_input_args: Vec<String>,
+    post_input_args: Vec<String>,
+    track_progress: bool,
+    expected_duration: Option<f64>,
+}
+
+struct WorkerContext<'a> {
     ffmpeg_path: &'a Path,
     event_tx: &'a Sender<ConversionEvent>,
     repaint: &'a egui::Context,
@@ -118,17 +145,17 @@ struct ProgressTracker {
 }
 
 impl ProgressTracker {
-    fn new(enabled: bool) -> Self {
+    fn new(enabled: bool, expected_duration: Option<f64>) -> Self {
         Self {
             enabled,
-            duration: None,
+            duration: expected_duration.and_then(valid_duration),
             last_progress: 0.0,
         }
     }
 
     fn observe_duration(&mut self, duration: f64) {
-        if self.duration.is_none() && duration.is_finite() && duration.is_sign_positive() {
-            self.duration = Some(duration);
+        if self.duration.is_none() {
+            self.duration = valid_duration(duration);
         }
     }
 
@@ -147,28 +174,22 @@ impl ProgressTracker {
     }
 }
 
-pub fn spawn_conversion(
-    request: BatchConversionRequest,
-    repaint: egui::Context,
-) -> ConversionHandle {
+fn spawn_worker_handle<F>(worker: F) -> ConversionHandle
+where
+    F: FnOnce(WorkerChannels) + Send + 'static,
+{
     let (event_tx, events) = mpsc::channel();
     let cancel_requested = Arc::new(AtomicBool::new(false));
     let stdin = Arc::new(Mutex::new(None));
     let active_watchdog = Arc::new(Mutex::new(None));
 
-    let worker_cancel_requested = Arc::clone(&cancel_requested);
-    let worker_stdin = Arc::clone(&stdin);
-    let worker_active_watchdog = Arc::clone(&active_watchdog);
-    let join = thread::spawn(move || {
-        run_worker(
-            request,
-            event_tx,
-            repaint,
-            worker_cancel_requested,
-            worker_stdin,
-            worker_active_watchdog,
-        );
-    });
+    let channels = WorkerChannels {
+        event_tx,
+        cancel_requested: Arc::clone(&cancel_requested),
+        stdin: Arc::clone(&stdin),
+        active_watchdog: Arc::clone(&active_watchdog),
+    };
+    let join = thread::spawn(move || worker(channels));
 
     ConversionHandle {
         events,
@@ -177,6 +198,35 @@ pub fn spawn_conversion(
         active_watchdog,
         join: Some(join),
     }
+}
+
+pub fn spawn_conversion(
+    request: BatchConversionRequest,
+    repaint: egui::Context,
+) -> ConversionHandle {
+    spawn_worker_handle(move |channels| {
+        run_worker(
+            request,
+            channels.event_tx,
+            repaint,
+            channels.cancel_requested,
+            channels.stdin,
+            channels.active_watchdog,
+        );
+    })
+}
+
+pub fn spawn_video_edit(request: VideoEditRequest, repaint: egui::Context) -> ConversionHandle {
+    spawn_worker_handle(move |channels| {
+        run_video_edit_worker(
+            request,
+            channels.event_tx,
+            repaint,
+            channels.cancel_requested,
+            channels.stdin,
+            channels.active_watchdog,
+        );
+    })
 }
 
 impl ConversionHandle {
@@ -242,52 +292,42 @@ fn run_worker(
     active_watchdog: Arc<Mutex<Option<Sender<WatchdogCommand>>>>,
 ) {
     let total = request.items.len();
-    let mut succeeded = Vec::new();
-    let mut failed = Vec::new();
-    let mut cancelled = false;
 
     if total == 0 {
-        send_event(
+        send_completed_summary(
             &event_tx,
             &repaint,
-            ConversionEvent::Completed(BatchSummary {
+            BatchSummary {
                 total,
-                succeeded,
-                failed,
+                succeeded: Vec::new(),
+                failed: Vec::new(),
                 cancelled: cancel_requested.load(Ordering::SeqCst),
-            }),
+            },
         );
         return;
     }
 
     if cancel_requested.load(Ordering::SeqCst) {
-        send_event(
+        send_completed_summary(
             &event_tx,
             &repaint,
-            ConversionEvent::Completed(BatchSummary {
+            BatchSummary {
                 total,
-                succeeded,
-                failed,
+                succeeded: Vec::new(),
+                failed: Vec::new(),
                 cancelled: true,
-            }),
+            },
         );
         return;
     }
 
     if let Err(error) = validate_output_dir(request.options.output_dir.as_deref()) {
-        failed.push((
-            request.items[0].input.clone(),
-            ConversionFailure::Other(format!("{error:#}")),
-        ));
-        send_event(
+        send_single_failure(
             &event_tx,
             &repaint,
-            ConversionEvent::Completed(BatchSummary {
-                total,
-                succeeded,
-                failed,
-                cancelled: false,
-            }),
+            total,
+            request.items[0].input.clone(),
+            ConversionFailure::Other(format!("{error:#}")),
         );
         return;
     }
@@ -295,27 +335,18 @@ fn run_worker(
     let ffmpeg_path = match embedded::ffmpeg_path() {
         Ok(path) => path,
         Err(error) => {
-            failed.push((
-                request.items[0].input.clone(),
-                ConversionFailure::Other(format!("{error:#}")),
-            ));
-            send_event(
+            send_single_failure(
                 &event_tx,
                 &repaint,
-                ConversionEvent::Completed(BatchSummary {
-                    total,
-                    succeeded,
-                    failed,
-                    cancelled: false,
-                }),
+                total,
+                request.items[0].input.clone(),
+                ConversionFailure::Other(format!("{error:#}")),
             );
             return;
         }
     };
 
     let ctx = WorkerContext {
-        format: request.format,
-        options: &request.options,
         ffmpeg_path: &ffmpeg_path,
         event_tx: &event_tx,
         repaint: &repaint,
@@ -324,24 +355,149 @@ fn run_worker(
         active_watchdog: &active_watchdog,
     };
 
-    for (index, item) in request.items.iter().enumerate() {
-        if cancel_requested.load(Ordering::SeqCst) {
+    let jobs = request
+        .items
+        .iter()
+        .map(|item| FileJob {
+            input: &item.input,
+            format: request.format,
+            output_dir: request.options.output_dir.as_deref(),
+            suffix_tag: "converted",
+            pre_input_args: Vec::new(),
+            post_input_args: request
+                .format
+                .ffmpeg_args(item.input_kind, &request.options),
+            track_progress: request.format.tracks_duration_progress(item.input_kind),
+            expected_duration: None,
+        })
+        .collect::<Vec<_>>();
+
+    let summary = execute_jobs(&ctx, &jobs);
+    send_completed_summary(&event_tx, &repaint, summary);
+}
+
+fn run_video_edit_worker(
+    request: VideoEditRequest,
+    event_tx: Sender<ConversionEvent>,
+    repaint: egui::Context,
+    cancel_requested: Arc<AtomicBool>,
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
+    active_watchdog: Arc<Mutex<Option<Sender<WatchdogCommand>>>>,
+) {
+    const TOTAL: usize = 1;
+
+    if cancel_requested.load(Ordering::SeqCst) {
+        send_completed_summary(
+            &event_tx,
+            &repaint,
+            BatchSummary {
+                total: TOTAL,
+                succeeded: Vec::new(),
+                failed: Vec::new(),
+                cancelled: true,
+            },
+        );
+        return;
+    }
+
+    if !request
+        .settings
+        .is_valid_range(request.metadata.duration_secs)
+    {
+        send_single_failure(
+            &event_tx,
+            &repaint,
+            TOTAL,
+            request.input,
+            ConversionFailure::Other(format!(
+                "invalid video trim range: start {:.3}s to end {:.3}s (video duration {:.3}s)",
+                request.settings.start_secs,
+                request.settings.end_secs,
+                request.metadata.duration_secs,
+            )),
+        );
+        return;
+    }
+
+    if let Err(error) = validate_output_dir(request.settings.output_dir.as_deref()) {
+        send_single_failure(
+            &event_tx,
+            &repaint,
+            TOTAL,
+            request.input,
+            ConversionFailure::Other(format!("{error:#}")),
+        );
+        return;
+    }
+
+    let ffmpeg_path = match embedded::ffmpeg_path() {
+        Ok(path) => path,
+        Err(error) => {
+            send_single_failure(
+                &event_tx,
+                &repaint,
+                TOTAL,
+                request.input,
+                ConversionFailure::Other(format!("{error:#}")),
+            );
+            return;
+        }
+    };
+
+    let BuiltFfmpegArgs {
+        pre_input,
+        post_input,
+    } = request.settings.build_ffmpeg_args(&request.metadata);
+    let expected_duration = Some(request.settings.expected_output_duration(&request.metadata));
+
+    let ctx = WorkerContext {
+        ffmpeg_path: &ffmpeg_path,
+        event_tx: &event_tx,
+        repaint: &repaint,
+        cancel_requested: &cancel_requested,
+        stdin: &stdin,
+        active_watchdog: &active_watchdog,
+    };
+
+    let job = FileJob {
+        input: &request.input,
+        format: request.settings.output_format,
+        output_dir: request.settings.output_dir.as_deref(),
+        suffix_tag: "edited",
+        pre_input_args: pre_input,
+        post_input_args: post_input,
+        track_progress: true,
+        expected_duration,
+    };
+
+    let summary = execute_jobs(&ctx, &[job]);
+    send_completed_summary(&event_tx, &repaint, summary);
+}
+
+fn execute_jobs(ctx: &WorkerContext<'_>, jobs: &[FileJob<'_>]) -> BatchSummary {
+    let total = jobs.len();
+    let mut succeeded = Vec::new();
+    let mut failed = Vec::new();
+    let mut cancelled = false;
+
+    for (index, job) in jobs.iter().enumerate() {
+        if ctx.cancel_requested.load(Ordering::SeqCst) {
             cancelled = true;
             break;
         }
 
         send_event(
-            &event_tx,
-            &repaint,
+            ctx.event_tx,
+            ctx.repaint,
             ConversionEvent::FileStarted {
                 index,
                 total,
-                input: item.input.clone(),
+                input: job.input.to_path_buf(),
             },
         );
         send_event(
-            &event_tx,
-            &repaint,
+            ctx.event_tx,
+            ctx.repaint,
             ConversionEvent::Progress {
                 index,
                 total,
@@ -349,33 +505,56 @@ fn run_worker(
             },
         );
 
-        match run_file(&ctx, item, BatchSlot { index, total }) {
+        match run_file(ctx, job, BatchSlot { index, total }) {
             FileOutcome::Finished(output) => {
-                succeeded.push((item.input.clone(), output));
+                succeeded.push((job.input.to_path_buf(), output));
             }
             FileOutcome::Cancelled => {
                 cancelled = true;
                 break;
             }
             FileOutcome::Failed(ConversionFailure::FfmpegNotFound) => {
-                failed.push((item.input.clone(), ConversionFailure::FfmpegNotFound));
+                failed.push((job.input.to_path_buf(), ConversionFailure::FfmpegNotFound));
                 break;
             }
             FileOutcome::Failed(failure) => {
-                failed.push((item.input.clone(), failure));
+                failed.push((job.input.to_path_buf(), failure));
             }
         }
     }
 
-    send_event(
-        &event_tx,
-        &repaint,
-        ConversionEvent::Completed(BatchSummary {
+    BatchSummary {
+        total,
+        succeeded,
+        failed,
+        cancelled,
+    }
+}
+
+fn send_completed_summary(
+    event_tx: &Sender<ConversionEvent>,
+    repaint: &egui::Context,
+    summary: BatchSummary,
+) {
+    send_event(event_tx, repaint, ConversionEvent::Completed(summary));
+}
+
+fn send_single_failure(
+    event_tx: &Sender<ConversionEvent>,
+    repaint: &egui::Context,
+    total: usize,
+    input: PathBuf,
+    failure: ConversionFailure,
+) {
+    send_completed_summary(
+        event_tx,
+        repaint,
+        BatchSummary {
             total,
-            succeeded,
-            failed,
-            cancelled,
-        }),
+            succeeded: Vec::new(),
+            failed: vec![(input, failure)],
+            cancelled: false,
+        },
     );
 }
 
@@ -392,9 +571,26 @@ fn validate_output_dir(output_dir: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
-fn run_file(ctx: &WorkerContext<'_>, item: &ConversionItem, slot: BatchSlot) -> FileOutcome {
-    let output_dir = ctx.options.output_dir.as_deref();
-    let temporary_path = match temporary_output_path(&item.input, ctx.format, output_dir) {
+fn build_ffmpeg_command(
+    ffmpeg_path: &Path,
+    job: &FileJob<'_>,
+    temporary_path: &Path,
+) -> FfmpegCommand {
+    let mut command = FfmpegCommand::new_with_path(ffmpeg_path);
+    command
+        .arg("-hide_banner")
+        .arg("-stats")
+        .arg("-n")
+        .args(&job.pre_input_args)
+        .arg("-i")
+        .arg(job.input.as_os_str())
+        .args(&job.post_input_args)
+        .arg(temporary_path.as_os_str());
+    command
+}
+
+fn run_file(ctx: &WorkerContext<'_>, job: &FileJob<'_>, slot: BatchSlot) -> FileOutcome {
+    let temporary_path = match temporary_output_path(job.input, job.format, job.output_dir) {
         Ok(path) => path,
         Err(error) => {
             return FileOutcome::Failed(ConversionFailure::Other(format!("{error:#}")));
@@ -405,15 +601,7 @@ fn run_file(ctx: &WorkerContext<'_>, item: &ConversionItem, slot: BatchSlot) -> 
         return FileOutcome::Cancelled;
     }
 
-    let mut command = FfmpegCommand::new_with_path(ctx.ffmpeg_path);
-    command
-        .arg("-hide_banner")
-        .arg("-stats")
-        .arg("-n")
-        .arg("-i")
-        .arg(item.input.as_os_str())
-        .args(ctx.format.ffmpeg_args(item.input_kind, ctx.options))
-        .arg(temporary_path.as_os_str());
+    let mut command = build_ffmpeg_command(ctx.ffmpeg_path, job, &temporary_path);
 
     let mut child = match command.spawn() {
         Ok(child) => child,
@@ -453,9 +641,7 @@ fn run_file(ctx: &WorkerContext<'_>, item: &ConversionItem, slot: BatchSlot) -> 
     };
 
     let outcome = match store_watchdog {
-        Ok(()) => {
-            run_spawned_conversion(ctx, item, slot, &temporary_path, &mut child, &watchdog_tx)
-        }
+        Ok(()) => run_spawned_conversion(ctx, job, slot, &temporary_path, &mut child, &watchdog_tx),
         Err(error) => {
             fail_spawned_conversion(&mut child, &temporary_path, ctx.stdin, &watchdog_tx, error)
         }
@@ -479,7 +665,7 @@ fn run_file(ctx: &WorkerContext<'_>, item: &ConversionItem, slot: BatchSlot) -> 
 
 fn run_spawned_conversion(
     ctx: &WorkerContext<'_>,
-    item: &ConversionItem,
+    job: &FileJob<'_>,
     slot: BatchSlot,
     temporary_path: &Path,
     child: &mut FfmpegChild,
@@ -538,8 +724,7 @@ fn run_spawned_conversion(
         }
     };
 
-    let mut progress_tracker =
-        ProgressTracker::new(ctx.format.tracks_duration_progress(item.input_kind));
+    let mut progress_tracker = ProgressTracker::new(job.track_progress, job.expected_duration);
     let mut last_diagnostic = None;
 
     for event in &mut iterator {
@@ -624,11 +809,12 @@ fn run_spawned_conversion(
         return FileOutcome::Failed(ConversionFailure::Other(diagnostic));
     }
 
-    match publish_output(
+    match publish_output_with_suffix(
         temporary_path,
-        &item.input,
-        ctx.format,
-        ctx.options.output_dir.as_deref(),
+        job.input,
+        job.format,
+        job.output_dir,
+        job.suffix_tag,
     ) {
         Ok(output) => FileOutcome::Finished(output),
         Err(error) => {
@@ -711,8 +897,12 @@ fn extract_stats_time(line: &str) -> Option<&str> {
     (!time.is_empty()).then_some(time)
 }
 
+fn valid_duration(duration: f64) -> Option<f64> {
+    (duration.is_finite() && duration > 0.0).then_some(duration)
+}
+
 fn calculate_progress(duration: Option<f64>, time: &str, last_progress: f32) -> ProgressUpdate {
-    let Some(duration) = duration.filter(|duration| duration.is_finite() && *duration > 0.0) else {
+    let Some(duration) = duration.and_then(valid_duration) else {
         return ProgressUpdate::Indeterminate;
     };
     let Ok(time) = FfmpegTimeDuration::try_from(time) else {
@@ -902,11 +1092,11 @@ mod tests {
 
     #[test]
     fn progress_tracker_respects_enabled_flag_and_monotonic_updates() {
-        let mut disabled = ProgressTracker::new(false);
+        let mut disabled = ProgressTracker::new(false, None);
         disabled.observe_duration(10.0);
         assert_eq!(disabled.observe_time("00:00:05.000"), None);
 
-        let mut enabled = ProgressTracker::new(true);
+        let mut enabled = ProgressTracker::new(true, None);
         enabled.observe_duration(f64::NAN);
         enabled.observe_duration(10.0);
         enabled.observe_duration(20.0); // first valid duration wins
@@ -915,6 +1105,99 @@ mod tests {
             .expect("determinate progress");
         assert!((first - 0.5).abs() < 0.0001);
         assert_eq!(enabled.observe_time("00:00:04.000"), None);
+    }
+
+    #[test]
+    fn progress_tracker_preserves_expected_duration_across_parsed_duration() {
+        // 10s trimmed clip from a 1-hour video: raw input duration must not overwrite expected duration.
+        let mut trimmed = ProgressTracker::new(true, Some(10.0));
+        trimmed.observe_duration(3600.0);
+        let half = trimmed
+            .observe_time("00:00:05.000")
+            .expect("trimmed midpoint progress");
+        assert!((half - 0.5).abs() < 0.0001, "{half} != 0.5");
+        assert_eq!(trimmed.observe_time("00:00:04.000"), None);
+        let near_end = trimmed
+            .observe_time("00:00:10.000")
+            .expect("trimmed clamped progress");
+        assert!((near_end - 0.99).abs() < 0.0001, "{near_end} != 0.99");
+
+        // 10s trimmed clip at 2x speed => 5s expected output duration.
+        let mut sped_up = ProgressTracker::new(true, Some(5.0));
+        sped_up.observe_duration(3600.0);
+        let half_speed = sped_up
+            .observe_time("00:00:02.500")
+            .expect("speed-adjusted midpoint progress");
+        assert!((half_speed - 0.5).abs() < 0.0001, "{half_speed} != 0.5");
+        let end_speed = sped_up
+            .observe_time("00:00:05.000")
+            .expect("speed-adjusted clamped progress");
+        assert!((end_speed - 0.99).abs() < 0.0001, "{end_speed} != 0.99");
+
+        // Non-positive or non-finite expected duration falls back to observed duration.
+        let mut fallback = ProgressTracker::new(true, Some(0.0));
+        fallback.observe_duration(20.0);
+        let quarter = fallback
+            .observe_time("00:00:05.000")
+            .expect("fallback duration progress");
+        assert!((quarter - 0.25).abs() < 0.0001, "{quarter} != 0.25");
+
+        let mut disabled = ProgressTracker::new(false, Some(10.0));
+        disabled.observe_duration(3600.0);
+        assert_eq!(disabled.observe_time("00:00:05.000"), None);
+    }
+
+    #[test]
+    fn build_ffmpeg_command_places_pre_and_post_input_args_in_order() {
+        let input = Path::new("clip.mp4");
+        let temp_output = Path::new(".clip.forma-part-1-1.mp4");
+        let job = FileJob {
+            input,
+            format: OutputFormat::Mp4,
+            output_dir: None,
+            suffix_tag: "edited",
+            pre_input_args: vec![
+                "-ss".to_owned(),
+                "2.000".to_owned(),
+                "-t".to_owned(),
+                "4.000".to_owned(),
+            ],
+            post_input_args: vec![
+                "-map".to_owned(),
+                "0:v:0".to_owned(),
+                "-c".to_owned(),
+                "copy".to_owned(),
+            ],
+            track_progress: true,
+            expected_duration: Some(4.0),
+        };
+
+        let command = build_ffmpeg_command(Path::new("ffmpeg"), &job, temp_output);
+        let args = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        let arg_refs = args.iter().map(String::as_str).collect::<Vec<_>>();
+        let expected_tail = [
+            "-hide_banner",
+            "-stats",
+            "-n",
+            "-ss",
+            "2.000",
+            "-t",
+            "4.000",
+            "-i",
+            "clip.mp4",
+            "-map",
+            "0:v:0",
+            "-c",
+            "copy",
+            ".clip.forma-part-1-1.mp4",
+        ];
+        assert!(
+            arg_refs.ends_with(&expected_tail),
+            "unexpected command args: {args:?}"
+        );
     }
 
     #[test]
@@ -1114,5 +1397,131 @@ mod tests {
             &mut cancel_dispatched,
         );
         assert_eq!(watchdog_rx.try_recv(), Err(TryRecvError::Empty));
+    }
+
+    fn sample_video_metadata() -> VideoMetadata {
+        VideoMetadata {
+            duration_secs: 10.0,
+            width: Some(1280),
+            height: Some(720),
+            has_audio: true,
+            source_format: OutputFormat::Mp4,
+        }
+    }
+
+    #[test]
+    fn video_edit_rejects_invalid_trim_range_without_spawning_ffmpeg() {
+        let directory = TestDirectory::new();
+        let input = directory.path().join("clip.mp4");
+        let metadata = sample_video_metadata();
+
+        for (start, end) in [(5.0, 5.0), (6.0, 2.0)] {
+            let mut settings = VideoEditSettings::for_metadata(&metadata, None);
+            settings.start_secs = start;
+            settings.end_secs = end;
+
+            let mut handle = spawn_video_edit(
+                VideoEditRequest {
+                    input: input.clone(),
+                    metadata: metadata.clone(),
+                    settings,
+                },
+                egui::Context::default(),
+            );
+            handle.join().expect("join video edit worker");
+
+            let events = handle.events.try_iter().collect::<Vec<_>>();
+            assert_eq!(events.len(), 1);
+            let ConversionEvent::Completed(summary) = &events[0] else {
+                panic!("expected terminal Completed event, got {:?}", events[0]);
+            };
+            assert_eq!(summary.total, 1);
+            assert!(summary.succeeded.is_empty());
+            assert!(!summary.cancelled);
+            assert_eq!(summary.failed.len(), 1);
+            assert_eq!(summary.failed[0].0, input);
+            match &summary.failed[0].1 {
+                ConversionFailure::Other(message) => {
+                    assert!(
+                        message.contains("trim range"),
+                        "unexpected error message: {message}"
+                    );
+                }
+                other => panic!("expected Other failure, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn video_edit_rejects_invalid_output_dir_without_spawning_ffmpeg() {
+        let directory = TestDirectory::new();
+        let missing = directory.path().join("does-not-exist");
+        let input = directory.path().join("clip.mp4");
+        let metadata = sample_video_metadata();
+        let settings = VideoEditSettings::for_metadata(&metadata, Some(missing));
+
+        let mut handle = spawn_video_edit(
+            VideoEditRequest {
+                input: input.clone(),
+                metadata,
+                settings,
+            },
+            egui::Context::default(),
+        );
+        handle.join().expect("join video edit worker");
+
+        let events = handle.events.try_iter().collect::<Vec<_>>();
+        assert_eq!(events.len(), 1);
+        let ConversionEvent::Completed(summary) = &events[0] else {
+            panic!("expected terminal Completed event, got {:?}", events[0]);
+        };
+        assert_eq!(summary.total, 1);
+        assert!(summary.succeeded.is_empty());
+        assert!(!summary.cancelled);
+        assert_eq!(summary.failed.len(), 1);
+        assert_eq!(summary.failed[0].0, input);
+        match &summary.failed[0].1 {
+            ConversionFailure::Other(message) => {
+                assert!(
+                    message.contains("output directory"),
+                    "unexpected error message: {message}"
+                );
+            }
+            other => panic!("expected Other failure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pre_cancelled_video_edit_completes_without_spawning_ffmpeg() {
+        let (event_tx, events) = mpsc::channel();
+        let cancel_requested = Arc::new(AtomicBool::new(true));
+        let stdin = Arc::new(Mutex::new(None));
+        let active_watchdog = Arc::new(Mutex::new(None));
+        let metadata = sample_video_metadata();
+        let settings = VideoEditSettings::for_metadata(&metadata, None);
+
+        run_video_edit_worker(
+            VideoEditRequest {
+                input: PathBuf::from("clip.mp4"),
+                metadata,
+                settings,
+            },
+            event_tx,
+            egui::Context::default(),
+            cancel_requested,
+            stdin,
+            active_watchdog,
+        );
+
+        let received = events.try_iter().collect::<Vec<_>>();
+        assert_eq!(
+            received,
+            vec![ConversionEvent::Completed(BatchSummary {
+                total: 1,
+                succeeded: Vec::new(),
+                failed: Vec::new(),
+                cancelled: true,
+            })]
+        );
     }
 }

@@ -21,16 +21,30 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTT
 use crate::{
     conversion::{
         BatchConversionRequest, BatchSummary, ConversionEvent, ConversionFailure, ConversionHandle,
-        ConversionItem, spawn_conversion,
+        ConversionItem, VideoEditRequest, spawn_conversion, spawn_video_edit,
     },
     formats::{
         ConversionOptions, MediaKind, OutputFormat, QUALITY_PRESETS, QualityPreset,
-        RESOLUTION_PRESETS, ResolutionPreset, SUPPORTED_EXTENSIONS, available_output_formats,
-        detect_media_kind,
+        RESOLUTION_PRESETS, ResolutionPreset, SUPPORTED_EXTENSIONS, VIDEO_EXTENSIONS,
+        VIDEO_FORMATS, available_output_formats, detect_media_kind, detect_video_format,
+    },
+    video_edit::{
+        CROP_RATIOS, CropRatio, MIN_CLIP_DURATION_SECS, ProbeEvent, ROTATIONS, Rotation,
+        SPEED_PRESETS, SpeedPreset, THUMBNAIL_HEIGHT, THUMBNAIL_WIDTH, ThumbnailEvent,
+        ThumbnailFrame, ThumbnailSlot, VideoEditSettings, VideoMetadata, format_timestamp,
+        parse_timestamp, spawn_thumbnail_extract, spawn_video_probe,
     },
 };
 
 const FOCUS_LOSS_GRACE: Duration = Duration::from_secs(2);
+const THUMBNAIL_DEBOUNCE: Duration = Duration::from_millis(150);
+const THUMBNAIL_SIZE: egui::Vec2 = egui::vec2(THUMBNAIL_WIDTH as f32, THUMBNAIL_HEIGHT as f32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveTab {
+    Convert,
+    VideoEdit,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Language {
@@ -43,6 +57,8 @@ enum SelectionError {
     NotAFile,
     UnsupportedFormat,
     MixedMediaTypes,
+    SingleVideoOnly,
+    VideoOnly,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,13 +89,17 @@ enum AppState {
 
 #[derive(Debug)]
 enum AppAction {
+    SwitchTab(ActiveTab),
     PickFile,
+    PickEditVideo,
     AcceptDropped(Vec<PathBuf>),
     RemoveFile(usize),
     ClearFiles,
+    ClearEditVideo,
     PickOutputDir,
     ClearOutputDir,
     StartConversion,
+    StartVideoEdit,
     CancelConversion,
     OpenFolder,
     NewConversion,
@@ -90,6 +110,8 @@ enum AppAction {
 
 #[derive(Clone, Copy)]
 struct Strings {
+    tab_convert: &'static str,
+    tab_video_edit: &'static str,
     files: &'static str,
     select_file: &'static str,
     clear: &'static str,
@@ -126,9 +148,42 @@ struct Strings {
     unsupported_format: &'static str,
     not_a_file: &'static str,
     mixed_media_types: &'static str,
+    single_video_only: &'static str,
+    video_only: &'static str,
     ffmpeg_not_found: &'static str,
     quit: &'static str,
     media_files: &'static str,
+    video_files: &'static str,
+    select_video: &'static str,
+    video_edit_empty_hint: &'static str,
+    probing_video: &'static str,
+    has_audio: &'static str,
+    no_audio: &'static str,
+    preview_start: &'static str,
+    preview_end: &'static str,
+    preview_loading: &'static str,
+    preview_unavailable: &'static str,
+    trim_range: &'static str,
+    volume: &'static str,
+    mute: &'static str,
+    speed: &'static str,
+    rotation: &'static str,
+    crop: &'static str,
+    crop_original: &'static str,
+    flip_horizontal: &'static str,
+    flip_vertical: &'static str,
+    format_short: &'static str,
+    original_format_tag: &'static str,
+    lossless: &'static str,
+    fast_lossless_trim: &'static str,
+    reencode_required: &'static str,
+    export_clip: &'static str,
+    exporting_clip: &'static str,
+    cancel_edit: &'static str,
+    edit_completed: &'static str,
+    edit_cancelled: &'static str,
+    new_edit: &'static str,
+    edit_failed: &'static str,
     language_zh: &'static str,
     language_en: &'static str,
     language_separator: &'static str,
@@ -136,6 +191,8 @@ struct Strings {
 }
 
 const ZH_CN: Strings = Strings {
+    tab_convert: "格式转换",
+    tab_video_edit: "视频剪辑",
     files: "文件",
     select_file: "选择文件",
     clear: "清空",
@@ -172,9 +229,42 @@ const ZH_CN: Strings = Strings {
     unsupported_format: "不支持的文件格式",
     not_a_file: "所选路径不是文件",
     mixed_media_types: "不能混合不同类型的文件",
+    single_video_only: "视频剪辑一次只能选择一个视频",
+    video_only: "仅支持视频文件（MP4 / MKV / WEBM / MOV / AVI）",
     ffmpeg_not_found: "Forma 旁或系统 PATH 中未找到 FFmpeg",
     quit: "退出 Forma",
     media_files: "媒体文件",
+    video_files: "视频文件",
+    select_video: "选择视频",
+    video_edit_empty_hint: "拖放或选择视频，支持裁剪、音量、倍速、旋转与裁切",
+    probing_video: "正在读取视频信息…",
+    has_audio: "有音轨",
+    no_audio: "无音轨",
+    preview_start: "起点",
+    preview_end: "终点",
+    preview_loading: "读取中…",
+    preview_unavailable: "无预览",
+    trim_range: "裁剪",
+    volume: "音量",
+    mute: "静音",
+    speed: "倍速",
+    rotation: "旋转",
+    crop: "裁切",
+    crop_original: "原比例",
+    flip_horizontal: "水平",
+    flip_vertical: "垂直",
+    format_short: "格式",
+    original_format_tag: "(原格式)",
+    lossless: "无损",
+    fast_lossless_trim: "极速无损裁剪",
+    reencode_required: "需重新编码",
+    export_clip: "开始剪辑",
+    exporting_clip: "正在导出",
+    cancel_edit: "取消导出",
+    edit_completed: "导出完成",
+    edit_cancelled: "已取消",
+    new_edit: "继续剪辑",
+    edit_failed: "剪辑失败",
     language_zh: "中文",
     language_en: "EN",
     language_separator: "|",
@@ -182,6 +272,8 @@ const ZH_CN: Strings = Strings {
 };
 
 const EN: Strings = Strings {
+    tab_convert: "Convert",
+    tab_video_edit: "Video Edit",
     files: "Files",
     select_file: "Select files",
     clear: "Clear",
@@ -218,9 +310,42 @@ const EN: Strings = Strings {
     unsupported_format: "Unsupported file format",
     not_a_file: "Selected path is not a file",
     mixed_media_types: "Cannot mix different media types",
+    single_video_only: "Select one video at a time",
+    video_only: "Only video files are supported (MP4, MKV, WEBM, MOV, AVI)",
     ffmpeg_not_found: "FFmpeg was not found next to Forma or on PATH",
     quit: "Quit Forma",
     media_files: "Media files",
+    video_files: "Video files",
+    select_video: "Select video",
+    video_edit_empty_hint: "Drop or select a video to trim, adjust volume, speed, rotate, or crop",
+    probing_video: "Reading video info…",
+    has_audio: "Audio",
+    no_audio: "No audio",
+    preview_start: "Start",
+    preview_end: "End",
+    preview_loading: "Loading…",
+    preview_unavailable: "No preview",
+    trim_range: "Trim",
+    volume: "Volume",
+    mute: "Mute",
+    speed: "Speed",
+    rotation: "Rotate",
+    crop: "Crop",
+    crop_original: "Original",
+    flip_horizontal: "H-Flip",
+    flip_vertical: "V-Flip",
+    format_short: "Format",
+    original_format_tag: "(Original)",
+    lossless: "Lossless",
+    fast_lossless_trim: "Fast lossless",
+    reencode_required: "Re-encodes",
+    export_clip: "Export clip",
+    exporting_clip: "Exporting clip",
+    cancel_edit: "Cancel",
+    edit_completed: "Export complete",
+    edit_cancelled: "Export cancelled",
+    new_edit: "Edit another",
+    edit_failed: "Video edit failed",
     language_zh: "中文",
     language_en: "EN",
     language_separator: "|",
@@ -234,11 +359,31 @@ pub(crate) struct MonitorBounds {
 }
 
 pub struct FormaApp {
+    active_tab: ActiveTab,
     language: Language,
     selected_files: Vec<PathBuf>,
     media_kind: Option<MediaKind>,
     selected_format: Option<OutputFormat>,
     options: ConversionOptions,
+    edit_file: Option<PathBuf>,
+    edit_metadata: Option<VideoMetadata>,
+    edit_settings: Option<VideoEditSettings>,
+    edit_probing: bool,
+    edit_start_text: String,
+    edit_end_text: String,
+    edit_start_thumb: Option<egui::TextureHandle>,
+    edit_end_thumb: Option<egui::TextureHandle>,
+    edit_start_thumb_loading: bool,
+    edit_end_thumb_loading: bool,
+    probe_request_id: u64,
+    start_thumb_request_id: u64,
+    end_thumb_request_id: u64,
+    pending_start_thumb: Option<(f64, Instant)>,
+    pending_end_thumb: Option<(f64, Instant)>,
+    probe_tx: mpsc::Sender<ProbeEvent>,
+    probe_rx: mpsc::Receiver<ProbeEvent>,
+    thumb_tx: mpsc::Sender<ThumbnailEvent>,
+    thumb_rx: mpsc::Receiver<ThumbnailEvent>,
     state: AppState,
     pending_actions: Vec<AppAction>,
     conversion: Option<ConversionHandle>,
@@ -287,13 +432,36 @@ impl FormaApp {
             }
         }));
 
+        let (probe_tx, probe_rx) = mpsc::channel();
+        let (thumb_tx, thumb_rx) = mpsc::channel();
+
         creation_context.egui_ctx.request_repaint();
         Ok(Self {
+            active_tab: ActiveTab::Convert,
             language: Language::ZhCn,
             selected_files: Vec::new(),
             media_kind: None,
             selected_format: None,
             options: ConversionOptions::default(),
+            edit_file: None,
+            edit_metadata: None,
+            edit_settings: None,
+            edit_probing: false,
+            edit_start_text: String::new(),
+            edit_end_text: String::new(),
+            edit_start_thumb: None,
+            edit_end_thumb: None,
+            edit_start_thumb_loading: false,
+            edit_end_thumb_loading: false,
+            probe_request_id: 0,
+            start_thumb_request_id: 0,
+            end_thumb_request_id: 0,
+            pending_start_thumb: None,
+            pending_end_thumb: None,
+            probe_tx,
+            probe_rx,
+            thumb_tx,
+            thumb_rx,
             state: AppState::Idle,
             pending_actions: Vec::new(),
             conversion: None,
@@ -326,6 +494,213 @@ impl FormaApp {
         }
     }
 
+    fn select_edit_video(&mut self, paths: Vec<PathBuf>, ctx: &egui::Context) {
+        match validate_edit_video_paths(paths) {
+            Ok(path) => {
+                self.clear_edit_video();
+                self.edit_file = Some(path.clone());
+                self.edit_probing = true;
+                self.state = AppState::Idle;
+                self.probe_request_id = self.probe_request_id.wrapping_add(1);
+                spawn_video_probe(
+                    self.probe_request_id,
+                    path,
+                    self.probe_tx.clone(),
+                    ctx.clone(),
+                );
+            }
+            Err(error) => {
+                self.state = AppState::Error(AppError::Selection(error));
+            }
+        }
+    }
+
+    fn clear_edit_video(&mut self) {
+        self.edit_file = None;
+        self.edit_metadata = None;
+        self.edit_settings = None;
+        self.edit_probing = false;
+        self.edit_start_text.clear();
+        self.edit_end_text.clear();
+        self.edit_start_thumb = None;
+        self.edit_end_thumb = None;
+        self.edit_start_thumb_loading = false;
+        self.edit_end_thumb_loading = false;
+        self.pending_start_thumb = None;
+        self.pending_end_thumb = None;
+        self.probe_request_id = self.probe_request_id.wrapping_add(1);
+        self.start_thumb_request_id = self.start_thumb_request_id.wrapping_add(1);
+        self.end_thumb_request_id = self.end_thumb_request_id.wrapping_add(1);
+    }
+
+    fn dispatch_thumbnail_extract(
+        &mut self,
+        slot: ThumbnailSlot,
+        timestamp_secs: f64,
+        duration_secs: f64,
+        ctx: &egui::Context,
+    ) {
+        let Some(input) = self.edit_file.clone() else {
+            return;
+        };
+        let request_id = match slot {
+            ThumbnailSlot::Start => {
+                self.start_thumb_request_id = self.start_thumb_request_id.wrapping_add(1);
+                self.edit_start_thumb_loading = true;
+                self.start_thumb_request_id
+            }
+            ThumbnailSlot::End => {
+                self.end_thumb_request_id = self.end_thumb_request_id.wrapping_add(1);
+                self.edit_end_thumb_loading = true;
+                self.end_thumb_request_id
+            }
+        };
+        spawn_thumbnail_extract(
+            request_id,
+            slot,
+            input,
+            timestamp_secs,
+            duration_secs,
+            self.thumb_tx.clone(),
+            ctx.clone(),
+        );
+    }
+
+    fn schedule_thumbnail_extract(
+        &mut self,
+        slot: ThumbnailSlot,
+        timestamp_secs: f64,
+        delay: Duration,
+        ctx: &egui::Context,
+    ) {
+        let scheduled_at = Instant::now() + delay;
+        match slot {
+            ThumbnailSlot::Start => self.pending_start_thumb = Some((timestamp_secs, scheduled_at)),
+            ThumbnailSlot::End => self.pending_end_thumb = Some((timestamp_secs, scheduled_at)),
+        }
+        if delay.is_zero() {
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(delay);
+        }
+    }
+
+    fn handle_probe_events(&mut self, ctx: &egui::Context) {
+        let events = self.probe_rx.try_iter().collect::<Vec<_>>();
+        for event in events {
+            match event {
+                ProbeEvent::Finished { request_id, result } => {
+                    if request_id != self.probe_request_id {
+                        continue;
+                    }
+                    self.edit_probing = false;
+                    match result {
+                        Ok(meta) => {
+                            let settings = VideoEditSettings::for_metadata(
+                                &meta,
+                                self.options.output_dir.clone(),
+                            );
+                            let start_secs = settings.start_secs;
+                            let end_secs = settings.end_secs;
+                            let duration_secs = meta.duration_secs;
+                            self.edit_start_text = format_timestamp(start_secs);
+                            self.edit_end_text = format_timestamp(end_secs);
+                            self.edit_metadata = Some(meta);
+                            self.edit_settings = Some(settings);
+                            self.dispatch_thumbnail_extract(
+                                ThumbnailSlot::Start,
+                                start_secs,
+                                duration_secs,
+                                ctx,
+                            );
+                            self.dispatch_thumbnail_extract(
+                                ThumbnailSlot::End,
+                                end_secs,
+                                duration_secs,
+                                ctx,
+                            );
+                        }
+                        Err(error) => {
+                            self.clear_edit_video();
+                            if self.active_tab == ActiveTab::VideoEdit
+                                && !matches!(self.state, AppState::Running(_))
+                            {
+                                self.state = AppState::Error(AppError::Conversion(
+                                    ConversionFailure::Other(error),
+                                ));
+                            }
+                        }
+                    }
+                }
+                ProbeEvent::FfmpegNotFound { request_id } => {
+                    if request_id != self.probe_request_id {
+                        continue;
+                    }
+                    self.clear_edit_video();
+                    if self.active_tab == ActiveTab::VideoEdit
+                        && !matches!(self.state, AppState::Running(_))
+                    {
+                        self.state = AppState::Error(AppError::Conversion(
+                            ConversionFailure::FfmpegNotFound,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_thumbnail_events(&mut self, ctx: &egui::Context) {
+        let events = self.thumb_rx.try_iter().collect::<Vec<_>>();
+        for event in events {
+            let expected_id = match event.slot {
+                ThumbnailSlot::Start => self.start_thumb_request_id,
+                ThumbnailSlot::End => self.end_thumb_request_id,
+            };
+            if event.request_id != expected_id {
+                continue;
+            }
+            match event.slot {
+                ThumbnailSlot::Start => {
+                    self.edit_start_thumb_loading = false;
+                    if let Ok(frame) = event.result {
+                        self.edit_start_thumb =
+                            texture_from_thumbnail(ctx, "video-edit-start-thumb", frame);
+                    }
+                }
+                ThumbnailSlot::End => {
+                    self.edit_end_thumb_loading = false;
+                    if let Ok(frame) = event.result {
+                        self.edit_end_thumb =
+                            texture_from_thumbnail(ctx, "video-edit-end-thumb", frame);
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_pending_thumbnails(&mut self, ctx: &egui::Context) {
+        let Some(duration_secs) = self.edit_metadata.as_ref().map(|meta| meta.duration_secs) else {
+            self.pending_start_thumb = None;
+            self.pending_end_thumb = None;
+            return;
+        };
+        let now = Instant::now();
+        for slot in [ThumbnailSlot::Start, ThumbnailSlot::End] {
+            let pending = match slot {
+                ThumbnailSlot::Start => &mut self.pending_start_thumb,
+                ThumbnailSlot::End => &mut self.pending_end_thumb,
+            };
+            if let Some((timestamp_secs, scheduled_at)) = *pending {
+                if now >= scheduled_at {
+                    *pending = None;
+                    self.dispatch_thumbnail_extract(slot, timestamp_secs, duration_secs, ctx);
+                } else {
+                    ctx.request_repaint_after(scheduled_at.saturating_duration_since(now));
+                }
+            }
+        }
+    }
+
     fn execute_action(
         &mut self,
         action: AppAction,
@@ -333,6 +708,17 @@ impl FormaApp {
         frame: &mut eframe::Frame,
     ) {
         match action {
+            AppAction::SwitchTab(tab) => {
+                if matches!(self.state, AppState::Running(_)) {
+                    return;
+                }
+                if self.active_tab != tab {
+                    self.active_tab = tab;
+                    if !matches!(self.state, AppState::Idle) {
+                        self.state = AppState::Idle;
+                    }
+                }
+            }
             AppAction::PickFile => {
                 if matches!(self.state, AppState::Running(_)) {
                     return;
@@ -351,6 +737,22 @@ impl FormaApp {
                     self.select_inputs(paths);
                 }
             }
+            AppAction::PickEditVideo => {
+                if matches!(self.state, AppState::Running(_)) {
+                    return;
+                }
+                self.focused_since_show = false;
+                self.focus_lost_at = None;
+                let selected = rfd::FileDialog::new()
+                    .add_filter(strings_for(self.language).video_files, VIDEO_EXTENSIONS)
+                    .pick_file();
+                if let Some(window) = frame.winit_window() {
+                    window.focus_window();
+                }
+                if let Some(path) = selected {
+                    self.select_edit_video(vec![path], ctx);
+                }
+            }
             AppAction::AcceptDropped(paths) => {
                 if matches!(self.state, AppState::Running(_)) {
                     return;
@@ -360,7 +762,10 @@ impl FormaApp {
                 if let Some(window) = frame.winit_window() {
                     window.focus_window();
                 }
-                self.select_inputs(paths);
+                match self.active_tab {
+                    ActiveTab::Convert => self.select_inputs(paths),
+                    ActiveTab::VideoEdit => self.select_edit_video(paths, ctx),
+                }
             }
             AppAction::RemoveFile(index) => {
                 if matches!(self.state, AppState::Running(_)) {
@@ -379,6 +784,12 @@ impl FormaApp {
                 }
                 self.clear_selection();
             }
+            AppAction::ClearEditVideo => {
+                if matches!(self.state, AppState::Running(_)) {
+                    return;
+                }
+                self.clear_edit_video();
+            }
             AppAction::PickOutputDir => {
                 if matches!(self.state, AppState::Running(_)) {
                     return;
@@ -394,7 +805,10 @@ impl FormaApp {
                     window.focus_window();
                 }
                 if let Some(dir) = selected {
-                    self.options.output_dir = Some(dir);
+                    self.options.output_dir = Some(dir.clone());
+                    if let Some(settings) = &mut self.edit_settings {
+                        settings.output_dir = Some(dir);
+                    }
                 }
             }
             AppAction::ClearOutputDir => {
@@ -402,8 +816,12 @@ impl FormaApp {
                     return;
                 }
                 self.options.output_dir = None;
+                if let Some(settings) = &mut self.edit_settings {
+                    settings.output_dir = None;
+                }
             }
             AppAction::StartConversion => self.start_conversion(ctx),
+            AppAction::StartVideoEdit => self.start_video_edit(ctx),
             AppAction::CancelConversion => {
                 if let AppState::Running(running) = &mut self.state
                     && !running.cancelling
@@ -470,6 +888,39 @@ impl FormaApp {
         ));
     }
 
+    fn start_video_edit(&mut self, ctx: &egui::Context) {
+        if self.conversion.is_some() || !matches!(self.state, AppState::Idle) || self.edit_probing {
+            return;
+        }
+        let (Some(input), Some(metadata), Some(mut settings)) = (
+            self.edit_file.clone(),
+            self.edit_metadata.clone(),
+            self.edit_settings.clone(),
+        ) else {
+            return;
+        };
+        if !settings.is_valid_range(metadata.duration_secs) {
+            return;
+        }
+        settings.output_dir = self.options.output_dir.clone();
+
+        self.state = AppState::Running(RunningState {
+            current_index: 0,
+            total: 1,
+            current_input: input.clone(),
+            progress: None,
+            cancelling: false,
+        });
+        self.conversion = Some(spawn_video_edit(
+            VideoEditRequest {
+                input,
+                metadata,
+                settings,
+            },
+            ctx.clone(),
+        ));
+    }
+
     fn open_output_folder(&mut self) {
         let AppState::Completed {
             summary,
@@ -478,7 +929,15 @@ impl FormaApp {
         else {
             return;
         };
-        let target_dir = self.options.output_dir.as_deref().or_else(|| {
+        let target_dir = match self.active_tab {
+            ActiveTab::Convert => self.options.output_dir.as_deref(),
+            ActiveTab::VideoEdit => self
+                .edit_settings
+                .as_ref()
+                .and_then(|settings| settings.output_dir.as_deref())
+                .or(self.options.output_dir.as_deref()),
+        }
+        .or_else(|| {
             summary
                 .succeeded
                 .first()
@@ -499,7 +958,10 @@ impl FormaApp {
     }
 
     fn reset_to_idle(&mut self) {
-        self.clear_selection();
+        match self.active_tab {
+            ActiveTab::Convert => self.clear_selection(),
+            ActiveTab::VideoEdit => self.clear_edit_video(),
+        }
         self.state = AppState::Idle;
     }
 
@@ -738,6 +1200,49 @@ impl FormaApp {
                 }
             });
         });
+        ui.separator();
+    }
+
+    fn render_tabs(&mut self, ui: &mut egui::Ui, strings: &Strings) {
+        let content_width = ui.available_width();
+        let item_spacing_x = ui.spacing().item_spacing.x;
+        let tab_width = ((content_width - item_spacing_x) / 2.0).floor();
+        let enabled = !matches!(self.state, AppState::Running(_));
+
+        let mut target_tab = None;
+        ui.add_enabled_ui(enabled, |ui| {
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::Button::selectable(
+                            self.active_tab == ActiveTab::Convert,
+                            strings.tab_convert,
+                        )
+                        .min_size(egui::vec2(tab_width, 26.0)),
+                    )
+                    .clicked()
+                    && self.active_tab != ActiveTab::Convert
+                {
+                    target_tab = Some(ActiveTab::Convert);
+                }
+                if ui
+                    .add(
+                        egui::Button::selectable(
+                            self.active_tab == ActiveTab::VideoEdit,
+                            strings.tab_video_edit,
+                        )
+                        .min_size(egui::vec2(tab_width, 26.0)),
+                    )
+                    .clicked()
+                    && self.active_tab != ActiveTab::VideoEdit
+                {
+                    target_tab = Some(ActiveTab::VideoEdit);
+                }
+            });
+        });
+        if let Some(tab) = target_tab {
+            self.queue_action(ui.ctx(), AppAction::SwitchTab(tab));
+        }
         ui.separator();
     }
 
@@ -1024,6 +1529,455 @@ impl FormaApp {
         }
     }
 
+    fn render_video_edit(&mut self, ui: &mut egui::Ui, strings: &Strings) {
+        let Some(edit_file) = self.edit_file.clone() else {
+            ui.vertical_centered(|ui| {
+                ui.add_space(132.0);
+                if ui
+                    .add(egui::Button::new(strings.select_video).min_size(egui::vec2(180.0, 34.0)))
+                    .clicked()
+                {
+                    self.queue_action(ui.ctx(), AppAction::PickEditVideo);
+                }
+                ui.add_space(10.0);
+                ui.label(
+                    egui::RichText::new(strings.video_edit_empty_hint)
+                        .weak()
+                        .size(12.0),
+                );
+            });
+            return;
+        };
+
+        ui.spacing_mut().item_spacing.y = 5.0;
+        ui.spacing_mut().interact_size.y = 24.0;
+        ui.spacing_mut().button_padding.y = 3.0;
+
+        let content_width = ui.available_width();
+        let item_spacing_x = ui.spacing().item_spacing.x;
+        let mut action = None;
+
+        // Row 1: Video file button + compact clear button + metadata summary
+        let file_name = display_file_name(&edit_file);
+        let file_label = truncate_middle(&file_name, 38);
+        let clear_width = 28.0;
+        let pick_width = (content_width - clear_width - item_spacing_x).max(120.0);
+        ui.horizontal(|ui| {
+            if ui
+                .add(egui::Button::new(file_label).min_size(egui::vec2(pick_width, 28.0)))
+                .on_hover_text(edit_file.display().to_string())
+                .clicked()
+            {
+                action = Some(AppAction::PickEditVideo);
+            }
+            if ui
+                .add(
+                    egui::Button::new(strings.close_window).min_size(egui::vec2(clear_width, 28.0)),
+                )
+                .on_hover_text(strings.clear)
+                .clicked()
+            {
+                action = Some(AppAction::ClearEditVideo);
+            }
+        });
+
+        let summary_text = if self.edit_probing {
+            strings.probing_video.to_owned()
+        } else if let Some(meta) = &self.edit_metadata {
+            format_video_metadata(meta, strings)
+        } else {
+            String::new()
+        };
+        if !summary_text.is_empty() {
+            ui.label(egui::RichText::new(summary_text).weak().size(11.5));
+        }
+
+        if self.edit_probing {
+            ui.vertical_centered(|ui| {
+                ui.add_space(120.0);
+                ui.spinner();
+            });
+            if let Some(action) = action {
+                self.queue_action(ui.ctx(), action);
+            }
+            return;
+        }
+
+        let (Some(meta), Some(settings)) = (&self.edit_metadata, &mut self.edit_settings) else {
+            if let Some(action) = action {
+                self.queue_action(ui.ctx(), action);
+            }
+            return;
+        };
+
+        let duration = meta.duration_secs;
+        let mut schedule_start: Option<(f64, Duration)> = None;
+        let mut schedule_end: Option<(f64, Duration)> = None;
+
+        // Row 2: Side-by-side Start & End frame previews
+        let start_caption = format!(
+            "{} {}",
+            strings.preview_start,
+            format_timestamp(settings.start_secs)
+        );
+        let end_caption = format!(
+            "{} {}",
+            strings.preview_end,
+            format_timestamp(settings.end_secs)
+        );
+        let preview_gap = 20.0;
+        let preview_inset = ((content_width - THUMBNAIL_SIZE.x * 2.0 - preview_gap) / 2.0).max(0.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            if preview_inset > 0.0 {
+                ui.add_space(preview_inset);
+            }
+            render_preview_card(
+                ui,
+                self.edit_start_thumb.as_ref(),
+                self.edit_start_thumb_loading,
+                &start_caption,
+                strings,
+            );
+            ui.add_space(preview_gap);
+            render_preview_card(
+                ui,
+                self.edit_end_thumb.as_ref(),
+                self.edit_end_thumb_loading,
+                &end_caption,
+                strings,
+            );
+        });
+
+        // Row 3: Trim header + Start & End sliders with timestamp inputs
+        let (clamped_start, clamped_end) = settings.clamped_range(duration);
+        let clip_secs = (clamped_end - clamped_start).max(0.0);
+        let expected_secs = settings.expected_output_duration(meta);
+        let duration_text = if settings.speed == SpeedPreset::X1 {
+            format_timestamp(clip_secs)
+        } else {
+            format!(
+                "{} → {}",
+                format_timestamp(clip_secs),
+                format_timestamp(expected_secs)
+            )
+        };
+        ui.horizontal(|ui| {
+            ui.label(strings.trim_range);
+            ui.label(egui::RichText::new(duration_text).weak().size(12.0));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .add_enabled(
+                        settings.has_trim(duration),
+                        egui::Button::new(egui::RichText::new(strings.reset).size(12.0))
+                            .min_size(egui::vec2(46.0, 20.0)),
+                    )
+                    .clicked()
+                {
+                    settings.start_secs = 0.0;
+                    settings.end_secs = duration;
+                    self.edit_start_text = format_timestamp(0.0);
+                    self.edit_end_text = format_timestamp(duration);
+                    schedule_start = Some((0.0, Duration::ZERO));
+                    schedule_end = Some((duration, Duration::ZERO));
+                }
+            });
+        });
+
+        let label_width = 36.0;
+        let ts_width = 76.0;
+        let trim_gap = 6.0;
+        let trim_slider_width =
+            (content_width - label_width - ts_width - trim_gap * 2.0 - 8.0).max(120.0);
+
+        let max_start = (settings.end_secs - MIN_CLIP_DURATION_SECS).max(0.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = trim_gap;
+            ui.add_sized(
+                egui::vec2(label_width, 22.0),
+                egui::Label::new(egui::RichText::new(strings.preview_start).size(12.0)),
+            );
+            ui.spacing_mut().slider_width = trim_slider_width;
+            let start_slider = ui.add(
+                egui::Slider::new(&mut settings.start_secs, 0.0..=max_start).show_value(false),
+            );
+            let start_changed = start_slider.changed();
+            if start_changed {
+                settings.start_secs = settings.start_secs.clamp(0.0, max_start);
+                self.edit_start_text = format_timestamp(settings.start_secs);
+                schedule_start = Some((settings.start_secs, THUMBNAIL_DEBOUNCE));
+            }
+            if start_slider.drag_stopped() && (start_changed || self.pending_start_thumb.is_some())
+            {
+                schedule_start = Some((settings.start_secs, Duration::ZERO));
+            }
+
+            let start_edit = ui.add(
+                egui::TextEdit::singleline(&mut self.edit_start_text)
+                    .id_salt("video-edit-start-ts")
+                    .desired_width(ts_width)
+                    .horizontal_align(Align::Center),
+            );
+            let start_committed = !start_changed
+                && (start_edit.lost_focus()
+                    || (start_edit.has_focus()
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter))));
+            if start_committed {
+                if let Some(parsed) = parse_timestamp(&self.edit_start_text) {
+                    let clamped = parsed.clamp(0.0, max_start);
+                    if (clamped - settings.start_secs).abs() > 0.001 {
+                        settings.start_secs = clamped;
+                        schedule_start = Some((settings.start_secs, Duration::ZERO));
+                    }
+                }
+                self.edit_start_text = format_timestamp(settings.start_secs);
+            }
+        });
+
+        let min_end = (settings.start_secs + MIN_CLIP_DURATION_SECS).min(duration);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = trim_gap;
+            ui.add_sized(
+                egui::vec2(label_width, 22.0),
+                egui::Label::new(egui::RichText::new(strings.preview_end).size(12.0)),
+            );
+            ui.spacing_mut().slider_width = trim_slider_width;
+            let end_slider = ui.add(
+                egui::Slider::new(&mut settings.end_secs, min_end..=duration).show_value(false),
+            );
+            let end_changed = end_slider.changed();
+            if end_changed {
+                settings.end_secs = settings.end_secs.clamp(min_end, duration);
+                self.edit_end_text = format_timestamp(settings.end_secs);
+                schedule_end = Some((settings.end_secs, THUMBNAIL_DEBOUNCE));
+            }
+            if end_slider.drag_stopped() && (end_changed || self.pending_end_thumb.is_some()) {
+                schedule_end = Some((settings.end_secs, Duration::ZERO));
+            }
+
+            let end_edit = ui.add(
+                egui::TextEdit::singleline(&mut self.edit_end_text)
+                    .id_salt("video-edit-end-ts")
+                    .desired_width(ts_width)
+                    .horizontal_align(Align::Center),
+            );
+            let end_committed = !end_changed
+                && (end_edit.lost_focus()
+                    || (end_edit.has_focus()
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter))));
+            if end_committed {
+                if let Some(parsed) = parse_timestamp(&self.edit_end_text) {
+                    let clamped = parsed.clamp(min_end, duration);
+                    if (clamped - settings.end_secs).abs() > 0.001 {
+                        settings.end_secs = clamped;
+                        schedule_end = Some((settings.end_secs, Duration::ZERO));
+                    }
+                }
+                self.edit_end_text = format_timestamp(settings.end_secs);
+            }
+        });
+
+        // Row 4: Audio (volume + mute) & Speed
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let audio_available = meta.has_audio;
+            ui.label(strings.volume);
+            ui.add_enabled_ui(audio_available && !settings.muted, |ui| {
+                ui.spacing_mut().slider_width = if audio_available { 88.0 } else { 72.0 };
+                ui.add(egui::Slider::new(&mut settings.volume_percent, 0..=200).show_value(false));
+            });
+            if audio_available {
+                let vol_text = if settings.muted {
+                    "0%".to_owned()
+                } else {
+                    format!("{}%", settings.volume_percent)
+                };
+                ui.add_sized(
+                    egui::vec2(36.0, 22.0),
+                    egui::Label::new(egui::RichText::new(vol_text).weak().size(12.0)),
+                );
+            }
+            ui.add_enabled_ui(audio_available, |ui| {
+                ui.checkbox(&mut settings.muted, strings.mute);
+            });
+            if !audio_available {
+                ui.label(egui::RichText::new(strings.no_audio).weak().size(11.5));
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                egui::ComboBox::from_id_salt("video-edit-speed")
+                    .selected_text(settings.speed.label())
+                    .width(62.0)
+                    .show_ui(ui, |ui| {
+                        for &preset in SPEED_PRESETS {
+                            ui.selectable_value(&mut settings.speed, preset, preset.label());
+                        }
+                    });
+                ui.label(strings.speed);
+            });
+        });
+
+        // Row 5: Transform (rotation + H/V flips) & Aspect Ratio Crop
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(strings.rotation);
+            egui::ComboBox::from_id_salt("video-edit-rotation")
+                .selected_text(rotation_label(settings.rotation))
+                .width(56.0)
+                .show_ui(ui, |ui| {
+                    for &rot in ROTATIONS {
+                        ui.selectable_value(&mut settings.rotation, rot, rotation_label(rot));
+                    }
+                });
+
+            ui.add_space(2.0);
+            ui.label(strings.crop);
+            egui::ComboBox::from_id_salt("video-edit-crop")
+                .selected_text(crop_ratio_label(settings.crop, strings))
+                .width(78.0)
+                .show_ui(ui, |ui| {
+                    for &ratio in CROP_RATIOS {
+                        ui.selectable_value(
+                            &mut settings.crop,
+                            ratio,
+                            crop_ratio_label(ratio, strings),
+                        );
+                    }
+                });
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.checkbox(&mut settings.flip_vertical, strings.flip_vertical);
+                ui.checkbox(&mut settings.flip_horizontal, strings.flip_horizontal);
+            });
+        });
+
+        // Row 6: Export format, quality, fast lossless toggle, and output folder
+        let format_selected =
+            video_edit_format_label(settings.output_format, meta.source_format, strings);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(strings.format_short);
+            egui::ComboBox::from_id_salt("video-edit-format")
+                .selected_text(format_selected)
+                .width(134.0)
+                .show_ui(ui, |ui| {
+                    for &format in VIDEO_FORMATS {
+                        let label = video_edit_format_label(format, meta.source_format, strings);
+                        ui.selectable_value(&mut settings.output_format, format, label);
+                    }
+                });
+
+            let uses_copy = settings.uses_stream_copy(meta);
+            let quality_text = if uses_copy {
+                strings.lossless
+            } else {
+                quality_label(settings.quality, strings)
+            };
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_enabled_ui(!uses_copy, |ui| {
+                    egui::ComboBox::from_id_salt("video-edit-quality")
+                        .selected_text(quality_text)
+                        .width(96.0)
+                        .show_ui(ui, |ui| {
+                            for &preset in QUALITY_PRESETS {
+                                ui.selectable_value(
+                                    &mut settings.quality,
+                                    preset,
+                                    quality_label(preset, strings),
+                                );
+                            }
+                        });
+                });
+                ui.label(strings.quality);
+            });
+        });
+
+        ui.horizontal(|ui| {
+            let can_copy = settings.can_stream_copy(meta);
+            let mut lossless_checked = can_copy && settings.fast_lossless_trim;
+            let response = ui.add_enabled(
+                can_copy,
+                egui::Checkbox::new(&mut lossless_checked, strings.fast_lossless_trim),
+            );
+            if can_copy && response.changed() {
+                settings.fast_lossless_trim = lossless_checked;
+            }
+            if !can_copy {
+                ui.label(
+                    egui::RichText::new(strings.reencode_required)
+                        .weak()
+                        .size(11.5),
+                );
+            }
+        });
+
+        let custom_dir = self.options.output_dir.clone();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(strings.output_dir);
+            let remaining = ui.available_width();
+            match custom_dir {
+                None => {
+                    if ui
+                        .add(
+                            egui::Button::new(strings.same_as_source)
+                                .min_size(egui::vec2(remaining.max(120.0), 26.0)),
+                        )
+                        .clicked()
+                    {
+                        action = Some(AppAction::PickOutputDir);
+                    }
+                }
+                Some(dir) => {
+                    let dir_name = display_file_name(&dir);
+                    let label = truncate_middle(&dir_name, 26);
+                    let reset_width = 52.0;
+                    let pick_width = (remaining - reset_width - 6.0).max(100.0);
+                    if ui
+                        .add(egui::Button::new(label).min_size(egui::vec2(pick_width, 26.0)))
+                        .on_hover_text(dir.display().to_string())
+                        .clicked()
+                    {
+                        action = Some(AppAction::PickOutputDir);
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(strings.reset)
+                                .min_size(egui::vec2(reset_width, 26.0)),
+                        )
+                        .clicked()
+                    {
+                        action = Some(AppAction::ClearOutputDir);
+                    }
+                }
+            }
+        });
+
+        // Row 7: Primary Export button
+        ui.add_space(4.0);
+        let can_export =
+            !self.edit_probing && settings.is_valid_range(duration) && self.conversion.is_none();
+        if ui
+            .add_enabled(
+                can_export,
+                egui::Button::new(strings.export_clip).min_size(egui::vec2(content_width, 32.0)),
+            )
+            .clicked()
+        {
+            action = Some(AppAction::StartVideoEdit);
+        }
+
+        if let Some((timestamp_secs, delay)) = schedule_start {
+            self.schedule_thumbnail_extract(ThumbnailSlot::Start, timestamp_secs, delay, ui.ctx());
+        }
+        if let Some((timestamp_secs, delay)) = schedule_end {
+            self.schedule_thumbnail_extract(ThumbnailSlot::End, timestamp_secs, delay, ui.ctx());
+        }
+        if let Some(action) = action {
+            self.queue_action(ui.ctx(), action);
+        }
+    }
+
     fn render_running(&mut self, ui: &mut egui::Ui, strings: &Strings, running: &RunningState) {
         let content_width = ui.available_width();
         let file_name = display_file_name(&running.current_input);
@@ -1037,22 +1991,46 @@ impl FormaApp {
         } else {
             truncate_middle(&file_name, 38)
         };
-        let target_summary = self.selected_format.map(|format| {
-            format!(
-                "→ {}",
-                format_display_label(format, self.media_kind, strings)
-            )
-        });
+        let heading = match self.active_tab {
+            ActiveTab::Convert => strings.converting,
+            ActiveTab::VideoEdit => strings.exporting_clip,
+        };
+        let target_summary = match self.active_tab {
+            ActiveTab::Convert => self.selected_format.map(|format| {
+                format!(
+                    "→ {}",
+                    format_display_label(format, self.media_kind, strings)
+                )
+            }),
+            ActiveTab::VideoEdit => self.edit_settings.as_ref().map(|settings| {
+                let uses_copy = self
+                    .edit_metadata
+                    .as_ref()
+                    .is_some_and(|meta| settings.uses_stream_copy(meta));
+                if uses_copy {
+                    format!(
+                        "→ {} · {}",
+                        settings.output_format.label(),
+                        strings.lossless
+                    )
+                } else {
+                    format!("→ {}", settings.output_format.label())
+                }
+            }),
+        };
         let cancel_label = if running.cancelling {
             strings.cancelling
         } else {
-            strings.cancel
+            match self.active_tab {
+                ActiveTab::Convert => strings.cancel,
+                ActiveTab::VideoEdit => strings.cancel_edit,
+            }
         };
 
         let mut cancel_clicked = false;
         ui.vertical_centered(|ui| {
-            ui.add_space(52.0);
-            ui.heading(strings.converting);
+            ui.add_space(76.0);
+            ui.heading(heading);
             ui.add_space(12.0);
             ui.label(progress_line)
                 .on_hover_text(running.current_input.display().to_string());
@@ -1107,10 +2085,14 @@ impl FormaApp {
             let heading = if has_succeeded {
                 format_cancelled_partial(self.language, summary.succeeded.len(), summary.total)
             } else {
-                strings.cancelled.to_owned()
+                match self.active_tab {
+                    ActiveTab::Convert => strings.cancelled,
+                    ActiveTab::VideoEdit => strings.edit_cancelled,
+                }
+                .to_owned()
             };
             ui.vertical_centered(|ui| {
-                ui.add_space(if has_failures { 16.0 } else { 64.0 });
+                ui.add_space(if has_failures { 16.0 } else { 88.0 });
                 ui.heading(heading);
             });
             if has_failures {
@@ -1135,10 +2117,18 @@ impl FormaApp {
         }
 
         if !has_failures {
+            let completed_heading = match self.active_tab {
+                ActiveTab::Convert => strings.completed,
+                ActiveTab::VideoEdit => strings.edit_completed,
+            };
+            let next_action_label = match self.active_tab {
+                ActiveTab::Convert => strings.new_conversion,
+                ActiveTab::VideoEdit => strings.new_edit,
+            };
             ui.vertical_centered(|ui| {
-                ui.add_space(56.0);
+                ui.add_space(80.0);
                 if summary.total <= 1 {
-                    ui.heading(strings.completed);
+                    ui.heading(completed_heading);
                     if let Some((_, output)) = summary.succeeded.first() {
                         ui.add_space(10.0);
                         let name = display_file_name(output);
@@ -1161,7 +2151,7 @@ impl FormaApp {
             if has_succeeded {
                 buttons.push((strings.open_folder, AppAction::OpenFolder));
             }
-            buttons.push((strings.new_conversion, AppAction::NewConversion));
+            buttons.push((next_action_label, AppAction::NewConversion));
             buttons.push((strings.close, AppAction::Hide));
             self.render_action_row(ui, buttons);
             return;
@@ -1170,7 +2160,10 @@ impl FormaApp {
         let heading = if has_succeeded {
             strings.partially_completed
         } else {
-            strings.conversion_failed
+            match self.active_tab {
+                ActiveTab::Convert => strings.conversion_failed,
+                ActiveTab::VideoEdit => strings.edit_failed,
+            }
         };
         let count_line = if has_succeeded {
             format_partial_counts(self.language, summary.succeeded.len(), summary.failed.len())
@@ -1227,23 +2220,29 @@ impl FormaApp {
 
     fn render_error(&mut self, ui: &mut egui::Ui, strings: &Strings, error: &AppError) {
         let mut back_clicked = false;
+        let failed_heading = match self.active_tab {
+            ActiveTab::Convert => strings.conversion_failed,
+            ActiveTab::VideoEdit => strings.edit_failed,
+        };
         ui.vertical_centered(|ui| {
-            ui.add_space(40.0);
+            ui.add_space(64.0);
             match error {
                 AppError::Selection(error) => {
                     ui.heading(match error {
                         SelectionError::NotAFile => strings.not_a_file,
                         SelectionError::UnsupportedFormat => strings.unsupported_format,
                         SelectionError::MixedMediaTypes => strings.mixed_media_types,
+                        SelectionError::SingleVideoOnly => strings.single_video_only,
+                        SelectionError::VideoOnly => strings.video_only,
                     });
                 }
                 AppError::Conversion(failure) => {
-                    ui.heading(strings.conversion_failed);
+                    ui.heading(failed_heading);
                     ui.add_space(12.0);
                     let message = failure_message(failure, strings);
                     egui::ScrollArea::vertical()
                         .id_salt("conversion-error-detail")
-                        .max_height(180.0)
+                        .max_height(200.0)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
                             ui.label(message);
@@ -1275,6 +2274,9 @@ impl eframe::App for FormaApp {
         self.handle_tray_events(frame);
         self.handle_menu_events(ctx);
         self.handle_conversion_events(ctx);
+        self.handle_probe_events(ctx);
+        self.handle_thumbnail_events(ctx);
+        self.handle_pending_thumbnails(ctx);
         self.handle_focus(ctx, frame);
 
         let actions = std::mem::take(&mut self.pending_actions);
@@ -1307,11 +2309,18 @@ impl eframe::App for FormaApp {
         let strings = strings_for(self.language);
         let state = self.state.clone();
         egui::CentralPanel::default()
-            .frame(egui::Frame::central_panel(ui.style()).inner_margin(egui::Margin::same(16)))
+            .frame(
+                egui::Frame::central_panel(ui.style())
+                    .inner_margin(egui::Margin::symmetric(16, 12)),
+            )
             .show(ui, |ui| {
                 self.render_header(ui, strings);
+                self.render_tabs(ui, strings);
                 match state {
-                    AppState::Idle => self.render_controls(ui, strings),
+                    AppState::Idle => match self.active_tab {
+                        ActiveTab::Convert => self.render_controls(ui, strings),
+                        ActiveTab::VideoEdit => self.render_video_edit(ui, strings),
+                    },
                     AppState::Running(running) => self.render_running(ui, strings, &running),
                     AppState::Completed {
                         summary,
@@ -1357,6 +2366,114 @@ fn resolution_label(preset: ResolutionPreset, strings: &Strings) -> &'static str
         ResolutionPreset::P720 => strings.resolution_720p,
         ResolutionPreset::P480 => strings.resolution_480p,
     }
+}
+
+fn rotation_label(rotation: Rotation) -> &'static str {
+    match rotation {
+        Rotation::None => "0°",
+        Rotation::Cw90 => "90°",
+        Rotation::Cw180 => "180°",
+        Rotation::Cw270 => "270°",
+    }
+}
+
+fn crop_ratio_label(crop: CropRatio, strings: &Strings) -> &'static str {
+    match crop {
+        CropRatio::Original => strings.crop_original,
+        CropRatio::Ratio16x9 => "16:9",
+        CropRatio::Ratio9x16 => "9:16",
+        CropRatio::Ratio1x1 => "1:1",
+        CropRatio::Ratio4x3 => "4:3",
+    }
+}
+
+fn video_edit_format_label(
+    format: OutputFormat,
+    source_format: OutputFormat,
+    strings: &Strings,
+) -> String {
+    if format == source_format {
+        format!("{} {}", format.label(), strings.original_format_tag)
+    } else {
+        format.label().to_owned()
+    }
+}
+
+fn format_video_metadata(meta: &VideoMetadata, strings: &Strings) -> String {
+    let mut parts = Vec::with_capacity(3);
+    parts.push(format_timestamp(meta.duration_secs));
+    if let (Some(width), Some(height)) = (meta.width, meta.height) {
+        parts.push(format!("{width}×{height}"));
+    }
+    parts.push(
+        if meta.has_audio {
+            strings.has_audio
+        } else {
+            strings.no_audio
+        }
+        .to_owned(),
+    );
+    parts.join(" · ")
+}
+
+fn texture_from_thumbnail(
+    ctx: &egui::Context,
+    name: &str,
+    frame: ThumbnailFrame,
+) -> Option<egui::TextureHandle> {
+    let expected_len = frame.width.checked_mul(frame.height)?.checked_mul(4)?;
+    if frame.width == 0 || frame.height == 0 || frame.rgba.len() != expected_len {
+        return None;
+    }
+    let image = egui::ColorImage::from_rgba_unmultiplied([frame.width, frame.height], &frame.rgba);
+    Some(ctx.load_texture(name, image, egui::TextureOptions::LINEAR))
+}
+
+fn render_preview_card(
+    ui: &mut egui::Ui,
+    texture: Option<&egui::TextureHandle>,
+    loading: bool,
+    caption: &str,
+    strings: &Strings,
+) {
+    let corner_radius = egui::CornerRadius::same(5);
+    ui.vertical(|ui| {
+        ui.set_width(THUMBNAIL_SIZE.x);
+        ui.spacing_mut().item_spacing.y = 3.0;
+        let (rect, _response) = ui.allocate_exact_size(THUMBNAIL_SIZE, egui::Sense::hover());
+        let painter = ui.painter();
+        painter.rect_filled(rect, corner_radius, egui::Color32::from_rgb(30, 30, 30));
+
+        if let Some(tex) = texture {
+            egui::Image::from_texture((tex.id(), THUMBNAIL_SIZE))
+                .corner_radius(corner_radius)
+                .paint_at(ui, rect);
+        } else {
+            let placeholder = if loading {
+                strings.preview_loading
+            } else {
+                strings.preview_unavailable
+            };
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                placeholder,
+                FontId::new(11.5, FontFamily::Proportional),
+                egui::Color32::from_rgb(176, 176, 176),
+            );
+        }
+
+        painter.rect_stroke(
+            rect,
+            corner_radius,
+            ui.visuals().widgets.noninteractive.bg_stroke,
+            egui::StrokeKind::Inside,
+        );
+
+        ui.with_layout(Layout::top_down(Align::Center), |ui| {
+            ui.label(egui::RichText::new(caption).weak().size(11.5));
+        });
+    });
 }
 
 fn failure_message<'a>(failure: &'a ConversionFailure, strings: &'a Strings) -> &'a str {
@@ -1515,6 +2632,22 @@ fn validate_input_paths(paths: Vec<PathBuf>) -> Result<(Vec<PathBuf>, MediaKind)
         unique_paths,
         detected_kind.expect("non-empty validated paths always yield a media kind"),
     ))
+}
+
+fn validate_edit_video_paths(paths: Vec<PathBuf>) -> Result<PathBuf, SelectionError> {
+    if paths.len() > 1 {
+        return Err(SelectionError::SingleVideoOnly);
+    }
+    let Some(path) = paths.into_iter().next() else {
+        return Err(SelectionError::NotAFile);
+    };
+    if !path.is_file() {
+        return Err(SelectionError::NotAFile);
+    }
+    if detect_video_format(&path).is_none() {
+        return Err(SelectionError::VideoOnly);
+    }
+    Ok(path)
 }
 
 fn remove_selected_file(
@@ -1993,5 +3126,135 @@ mod tests {
         assert!(truncated_cjk.ends_with(".mp4"));
         assert!(truncated_cjk.contains('…'));
         assert!(truncated_cjk.chars().map(char_display_width).sum::<usize>() <= 34);
+    }
+
+    #[test]
+    fn positions_video_edit_popup_and_clamps_monitor_edges() {
+        assert_eq!(
+            popup_position(
+                tray((1800.0, 1040.0), (32, 32)),
+                &[monitor((0, 0), (1920, 1080))],
+                PhysicalSize::new(440, 568),
+                8,
+            ),
+            Some(PhysicalPosition::new(1480, 464))
+        );
+        assert_eq!(
+            popup_position(
+                tray((10.0, 0.0), (32, 32)),
+                &[monitor((0, 0), (1920, 1080))],
+                PhysicalSize::new(440, 568),
+                8,
+            ),
+            Some(PhysicalPosition::new(0, 40))
+        );
+        assert_eq!(
+            popup_position(
+                tray((1320.0, 736.0), (32, 32)),
+                &[monitor((0, 0), (1366, 768))],
+                PhysicalSize::new(440, 568),
+                8,
+            ),
+            Some(PhysicalPosition::new(926, 160))
+        );
+    }
+
+    #[test]
+    fn validates_single_edit_video_paths() {
+        let dir = TempTestDir::new("edit-video");
+        let clip_mp4 = dir.create_file("clip.mp4");
+        let clip_mkv = dir.create_file("clip.MKV");
+        let clip_webm = dir.create_file("clip.webm");
+        let clip_mov = dir.create_file("clip.mov");
+        let clip_avi = dir.create_file("clip.avi");
+        let photo_png = dir.create_file("photo.png");
+        let song_mp3 = dir.create_file("song.mp3");
+        let notes_txt = dir.create_file("notes.txt");
+        let subfolder = dir.create_dir("folder");
+
+        assert_eq!(
+            validate_edit_video_paths(Vec::new()),
+            Err(SelectionError::NotAFile)
+        );
+        assert_eq!(
+            validate_edit_video_paths(vec![clip_mp4.clone(), clip_mkv.clone()]),
+            Err(SelectionError::SingleVideoOnly)
+        );
+        assert_eq!(
+            validate_edit_video_paths(vec![photo_png.clone(), clip_mp4.clone()]),
+            Err(SelectionError::SingleVideoOnly)
+        );
+        assert_eq!(
+            validate_edit_video_paths(vec![subfolder]),
+            Err(SelectionError::NotAFile)
+        );
+        assert_eq!(
+            validate_edit_video_paths(vec![dir.root.join("missing.mp4")]),
+            Err(SelectionError::NotAFile)
+        );
+        assert_eq!(
+            validate_edit_video_paths(vec![photo_png]),
+            Err(SelectionError::VideoOnly)
+        );
+        assert_eq!(
+            validate_edit_video_paths(vec![song_mp3]),
+            Err(SelectionError::VideoOnly)
+        );
+        assert_eq!(
+            validate_edit_video_paths(vec![notes_txt]),
+            Err(SelectionError::VideoOnly)
+        );
+
+        for video in [clip_mp4, clip_mkv, clip_webm, clip_mov, clip_avi] {
+            assert_eq!(validate_edit_video_paths(vec![video.clone()]), Ok(video));
+        }
+    }
+
+    #[test]
+    fn formats_video_metadata_and_original_format_labels() {
+        let meta_with_audio = VideoMetadata {
+            duration_secs: 83.4,
+            width: Some(1920),
+            height: Some(1080),
+            has_audio: true,
+            source_format: OutputFormat::Mp4,
+        };
+        assert_eq!(
+            format_video_metadata(&meta_with_audio, &ZH_CN),
+            "01:23.4 · 1920×1080 · 有音轨"
+        );
+        assert_eq!(
+            format_video_metadata(&meta_with_audio, &EN),
+            "01:23.4 · 1920×1080 · Audio"
+        );
+
+        let meta_silent = VideoMetadata {
+            duration_secs: 5.0,
+            width: None,
+            height: None,
+            has_audio: false,
+            source_format: OutputFormat::Mkv,
+        };
+        assert_eq!(
+            format_video_metadata(&meta_silent, &ZH_CN),
+            "00:05.0 · 无音轨"
+        );
+        assert_eq!(
+            format_video_metadata(&meta_silent, &EN),
+            "00:05.0 · No audio"
+        );
+
+        assert_eq!(
+            video_edit_format_label(OutputFormat::Mp4, OutputFormat::Mp4, &ZH_CN),
+            "MP4 (原格式)"
+        );
+        assert_eq!(
+            video_edit_format_label(OutputFormat::Mkv, OutputFormat::Mp4, &ZH_CN),
+            "MKV"
+        );
+        assert_eq!(
+            video_edit_format_label(OutputFormat::Webm, OutputFormat::Webm, &EN),
+            "WEBM (Original)"
+        );
     }
 }

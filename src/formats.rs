@@ -44,7 +44,6 @@ pub const IMAGE_FORMATS: &[OutputFormat] = &[
     OutputFormat::Gif,
 ];
 
-#[allow(dead_code)]
 pub const VIDEO_FORMATS: &[OutputFormat] = &[
     OutputFormat::Mp4,
     OutputFormat::Mkv,
@@ -81,6 +80,8 @@ pub const SUPPORTED_EXTENSIONS: &[&str] = &[
     "jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff", "gif", "mp4", "mkv", "webm", "mov", "avi",
     "mp3", "wav", "flac", "m4a", "aac", "ogg", "opus",
 ];
+
+pub const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mkv", "webm", "mov", "avi"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum QualityPreset {
@@ -290,95 +291,8 @@ impl OutputFormat {
             Self::Bmp => push_args(&mut args, &["-c:v", "bmp"]),
             Self::Tiff => push_args(&mut args, &["-c:v", "tiff"]),
             Self::Gif => push_args(&mut args, &["-c:v", "gif"]),
-            Self::Mp4 | Self::Mov => {
-                let (crf, audio_bitrate) = match options.quality {
-                    QualityPreset::High => ("18", "192k"),
-                    QualityPreset::Standard => ("23", "128k"),
-                    QualityPreset::Compact => ("28", "96k"),
-                };
-                push_args(
-                    &mut args,
-                    &[
-                        "-c:v",
-                        "libx264",
-                        "-preset",
-                        "veryfast",
-                        "-crf",
-                        crf,
-                        "-pix_fmt",
-                        "yuv420p",
-                        "-c:a",
-                        "aac",
-                        "-b:a",
-                        audio_bitrate,
-                        "-movflags",
-                        "+faststart",
-                    ],
-                );
-            }
-            Self::Mkv => {
-                let (crf, audio_bitrate) = match options.quality {
-                    QualityPreset::High => ("18", "192k"),
-                    QualityPreset::Standard => ("23", "128k"),
-                    QualityPreset::Compact => ("28", "96k"),
-                };
-                push_args(
-                    &mut args,
-                    &[
-                        "-c:v",
-                        "libx264",
-                        "-preset",
-                        "veryfast",
-                        "-crf",
-                        crf,
-                        "-c:a",
-                        "aac",
-                        "-b:a",
-                        audio_bitrate,
-                    ],
-                );
-            }
-            Self::Webm => {
-                let (crf, audio_bitrate) = match options.quality {
-                    QualityPreset::High => ("26", "160k"),
-                    QualityPreset::Standard => ("32", "128k"),
-                    QualityPreset::Compact => ("38", "96k"),
-                };
-                push_args(
-                    &mut args,
-                    &[
-                        "-c:v",
-                        "libvpx-vp9",
-                        "-crf",
-                        crf,
-                        "-b:v",
-                        "0",
-                        "-c:a",
-                        "libopus",
-                        "-b:a",
-                        audio_bitrate,
-                    ],
-                );
-            }
-            Self::Avi => {
-                let (qscale, audio_bitrate) = match options.quality {
-                    QualityPreset::High => ("3", "192k"),
-                    QualityPreset::Standard => ("5", "128k"),
-                    QualityPreset::Compact => ("8", "96k"),
-                };
-                push_args(
-                    &mut args,
-                    &[
-                        "-c:v",
-                        "mpeg4",
-                        "-q:v",
-                        qscale,
-                        "-c:a",
-                        "libmp3lame",
-                        "-b:a",
-                        audio_bitrate,
-                    ],
-                );
+            Self::Mp4 | Self::Mov | Self::Mkv | Self::Webm | Self::Avi => {
+                args.extend(video_encoder_args(self, options.quality, true));
             }
             Self::Mp3 => {
                 let bitrate = match options.quality {
@@ -420,11 +334,100 @@ impl OutputFormat {
     }
 }
 
+pub(crate) fn video_encoder_args(
+    format: OutputFormat,
+    quality: QualityPreset,
+    include_audio: bool,
+) -> Vec<String> {
+    let mut args = Vec::new();
+    match format {
+        OutputFormat::Mp4 | OutputFormat::Mov => {
+            let (crf, audio_bitrate) = match quality {
+                QualityPreset::High => ("18", "192k"),
+                QualityPreset::Standard => ("23", "128k"),
+                QualityPreset::Compact => ("28", "96k"),
+            };
+            push_args(
+                &mut args,
+                &[
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", crf, "-pix_fmt", "yuv420p",
+                ],
+            );
+            if include_audio {
+                push_args(&mut args, &["-c:a", "aac", "-b:a", audio_bitrate]);
+            } else {
+                push_args(&mut args, &["-an"]);
+            }
+            push_args(&mut args, &["-movflags", "+faststart"]);
+        }
+        OutputFormat::Mkv => {
+            let (crf, audio_bitrate) = match quality {
+                QualityPreset::High => ("18", "192k"),
+                QualityPreset::Standard => ("23", "128k"),
+                QualityPreset::Compact => ("28", "96k"),
+            };
+            push_args(
+                &mut args,
+                &["-c:v", "libx264", "-preset", "veryfast", "-crf", crf],
+            );
+            if include_audio {
+                push_args(&mut args, &["-c:a", "aac", "-b:a", audio_bitrate]);
+            } else {
+                push_args(&mut args, &["-an"]);
+            }
+        }
+        OutputFormat::Webm => {
+            let (crf, audio_bitrate) = match quality {
+                QualityPreset::High => ("26", "160k"),
+                QualityPreset::Standard => ("32", "128k"),
+                QualityPreset::Compact => ("38", "96k"),
+            };
+            push_args(&mut args, &["-c:v", "libvpx-vp9", "-crf", crf, "-b:v", "0"]);
+            if include_audio {
+                push_args(&mut args, &["-c:a", "libopus", "-b:a", audio_bitrate]);
+            } else {
+                push_args(&mut args, &["-an"]);
+            }
+        }
+        OutputFormat::Avi => {
+            let (qscale, audio_bitrate) = match quality {
+                QualityPreset::High => ("3", "192k"),
+                QualityPreset::Standard => ("5", "128k"),
+                QualityPreset::Compact => ("8", "96k"),
+            };
+            push_args(&mut args, &["-c:v", "mpeg4", "-q:v", qscale]);
+            if include_audio {
+                push_args(&mut args, &["-c:a", "libmp3lame", "-b:a", audio_bitrate]);
+            } else {
+                push_args(&mut args, &["-an"]);
+            }
+        }
+        _ => {}
+    }
+    args
+}
+
 pub fn available_output_formats(input_kind: MediaKind) -> &'static [OutputFormat] {
     match input_kind {
         MediaKind::Image => IMAGE_FORMATS,
         MediaKind::Video => VIDEO_OUTPUT_FORMATS,
         MediaKind::Audio => AUDIO_FORMATS,
+    }
+}
+
+pub fn detect_video_format(path: &Path) -> Option<OutputFormat> {
+    if !path.is_file() {
+        return None;
+    }
+
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    match extension.as_str() {
+        "mp4" => Some(OutputFormat::Mp4),
+        "mkv" => Some(OutputFormat::Mkv),
+        "webm" => Some(OutputFormat::Webm),
+        "mov" => Some(OutputFormat::Mov),
+        "avi" => Some(OutputFormat::Avi),
+        _ => None,
     }
 }
 
@@ -449,10 +452,11 @@ fn resolve_output_dir<'a>(input: &'a Path, output_dir: Option<&'a Path>) -> Resu
     }
 }
 
-pub fn output_path(
+pub fn output_path_with_suffix(
     input: &Path,
     format: OutputFormat,
     output_dir: Option<&Path>,
+    suffix_tag: &str,
 ) -> Result<PathBuf> {
     let parent = resolve_output_dir(input, output_dir)?;
     let stem = input
@@ -462,9 +466,9 @@ pub fn output_path(
     for suffix in 1_u64.. {
         let mut file_name = OsString::from(stem);
         if suffix == 1 {
-            file_name.push(format!("_converted.{}", format.extension()));
+            file_name.push(format!("_{suffix_tag}.{}", format.extension()));
         } else {
-            file_name.push(format!("_converted_{suffix}.{}", format.extension()));
+            file_name.push(format!("_{suffix_tag}_{suffix}.{}", format.extension()));
         }
 
         let candidate = parent.join(file_name);
@@ -474,6 +478,15 @@ pub fn output_path(
     }
 
     bail!("exhausted output file name space")
+}
+
+#[allow(dead_code)]
+pub fn output_path(
+    input: &Path,
+    format: OutputFormat,
+    output_dir: Option<&Path>,
+) -> Result<PathBuf> {
+    output_path_with_suffix(input, format, output_dir, "converted")
 }
 
 pub fn temporary_output_path(
@@ -503,21 +516,22 @@ pub fn temporary_output_path(
     }
 }
 
-pub(crate) fn publish_output(
+pub(crate) fn publish_output_with_suffix(
     temporary_path: &Path,
     input: &Path,
     format: OutputFormat,
     output_dir: Option<&Path>,
+    suffix_tag: &str,
 ) -> Result<PathBuf> {
     loop {
-        let candidate = output_path(input, format, output_dir)?;
+        let candidate = output_path_with_suffix(input, format, output_dir, suffix_tag)?;
         match rename_without_replacement(temporary_path, &candidate) {
             Ok(()) => return Ok(candidate),
             Err(_error) if candidate.exists() => continue,
             Err(error) => {
                 return Err(error).with_context(|| {
                     format!(
-                        "failed to publish converted output from {} to {}",
+                        "failed to publish {suffix_tag} output from {} to {}",
                         temporary_path.display(),
                         candidate.display()
                     )
@@ -525,6 +539,16 @@ pub(crate) fn publish_output(
             }
         }
     }
+}
+
+#[allow(dead_code)]
+pub(crate) fn publish_output(
+    temporary_path: &Path,
+    input: &Path,
+    format: OutputFormat,
+    output_dir: Option<&Path>,
+) -> Result<PathBuf> {
+    publish_output_with_suffix(temporary_path, input, format, output_dir, "converted")
 }
 
 #[cfg(windows)]
@@ -1313,5 +1337,158 @@ mod tests {
             OutputFormat::Wav.ffmpeg_args(MediaKind::Video, &high_1080),
             string_vec(&["-vn", "-map", "0:a:0", "-c:a", "pcm_s16le"])
         );
+    }
+
+    #[test]
+    fn detects_video_formats_case_insensitively_and_rejects_non_videos() {
+        let directory = TestDirectory::new();
+        let cases = [
+            ("clip.MP4", Some(OutputFormat::Mp4)),
+            ("clip.mKv", Some(OutputFormat::Mkv)),
+            ("clip.WEBM", Some(OutputFormat::Webm)),
+            ("clip.Mov", Some(OutputFormat::Mov)),
+            ("clip.avi", Some(OutputFormat::Avi)),
+            ("photo.jpg", None),
+            ("song.mp3", None),
+            ("notes.txt", None),
+            ("noext", None),
+        ];
+
+        for (name, expected) in cases {
+            let path = create_file(directory.path(), name, b"data");
+            assert_eq!(detect_video_format(&path), expected, "file {name}");
+        }
+
+        assert_eq!(detect_video_format(directory.path()), None);
+        assert_eq!(
+            detect_video_format(&directory.path().join("missing.mp4")),
+            None
+        );
+
+        for extension in VIDEO_EXTENSIONS {
+            let path = create_file(directory.path(), &format!("ext.{extension}"), b"video");
+            assert!(
+                detect_video_format(&path).is_some(),
+                "expected {extension} to detect as video format"
+            );
+        }
+    }
+
+    #[test]
+    fn output_path_and_publish_support_edited_suffix() {
+        let source_dir = TestDirectory::new();
+        let output_dir = TestDirectory::new();
+        let input = create_file(source_dir.path(), "clip.v1.mp4", b"video");
+
+        assert_eq!(
+            output_path_with_suffix(&input, OutputFormat::Mp4, None, "edited")
+                .expect("edited output path"),
+            source_dir.path().join("clip.v1_edited.mp4")
+        );
+
+        create_file(source_dir.path(), "clip.v1_edited.mp4", b"existing");
+        assert_eq!(
+            output_path_with_suffix(&input, OutputFormat::Mp4, None, "edited")
+                .expect("second edited output path"),
+            source_dir.path().join("clip.v1_edited_2.mp4")
+        );
+
+        let temporary = temporary_output_path(&input, OutputFormat::Mkv, Some(output_dir.path()))
+            .expect("temp path");
+        fs::write(&temporary, b"edited-mkv").expect("write temp");
+
+        let published = publish_output_with_suffix(
+            &temporary,
+            &input,
+            OutputFormat::Mkv,
+            Some(output_dir.path()),
+            "edited",
+        )
+        .expect("publish edited output");
+        assert_eq!(published, output_dir.path().join("clip.v1_edited.mkv"));
+        assert!(!temporary.exists());
+        assert_eq!(fs::read(&published).expect("read published"), b"edited-mkv");
+
+        assert_eq!(
+            output_path_with_suffix(&input, OutputFormat::Mkv, Some(output_dir.path()), "edited")
+                .expect("next edited output path"),
+            output_dir.path().join("clip.v1_edited_2.mkv")
+        );
+    }
+
+    #[test]
+    fn video_encoder_args_toggle_audio_flags_cleanly() {
+        assert_eq!(
+            video_encoder_args(OutputFormat::Mp4, QualityPreset::Standard, true),
+            string_vec(&[
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "23",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                "-movflags",
+                "+faststart",
+            ])
+        );
+        assert_eq!(
+            video_encoder_args(OutputFormat::Mp4, QualityPreset::High, false),
+            string_vec(&[
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "18",
+                "-pix_fmt",
+                "yuv420p",
+                "-an",
+                "-movflags",
+                "+faststart",
+            ])
+        );
+        assert_eq!(
+            video_encoder_args(OutputFormat::Mov, QualityPreset::Compact, false),
+            string_vec(&[
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "28",
+                "-pix_fmt",
+                "yuv420p",
+                "-an",
+                "-movflags",
+                "+faststart",
+            ])
+        );
+        assert_eq!(
+            video_encoder_args(OutputFormat::Mkv, QualityPreset::Standard, false),
+            string_vec(&[
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-an"
+            ])
+        );
+        assert_eq!(
+            video_encoder_args(OutputFormat::Webm, QualityPreset::High, false),
+            string_vec(&["-c:v", "libvpx-vp9", "-crf", "26", "-b:v", "0", "-an"])
+        );
+        assert_eq!(
+            video_encoder_args(OutputFormat::Avi, QualityPreset::Compact, false),
+            string_vec(&["-c:v", "mpeg4", "-q:v", "8", "-an"])
+        );
+
+        for format in VIDEO_FORMATS {
+            let muted = video_encoder_args(*format, QualityPreset::Standard, false);
+            assert!(muted.iter().any(|arg| arg == "-an"), "{format:?}");
+            assert!(!muted.iter().any(|arg| arg == "-c:a"), "{format:?}");
+            assert!(!muted.iter().any(|arg| arg == "-b:a"), "{format:?}");
+        }
     }
 }

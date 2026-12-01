@@ -4,6 +4,7 @@ mod app;
 mod conversion;
 mod embedded;
 mod formats;
+mod video_edit;
 
 use anyhow::{Context as _, Result};
 use app::FormaApp;
@@ -16,7 +17,7 @@ fn main() -> Result<()> {
     let tray_icon = Icon::from_rgba(icon_data.rgba.clone(), icon_data.width, icon_data.height)
         .context("failed to create the tray icon")?;
 
-    let size = egui::vec2(420.0, 472.0);
+    let size = egui::vec2(440.0, 568.0);
     let native_options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_inner_size(size)

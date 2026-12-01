@@ -4,11 +4,14 @@
 //! script does this), the FFmpeg executable is embedded into Forma.exe so the
 //! portable package stays a single file. On first use it is extracted to a
 //! per-user cache directory and reused afterwards, keyed by the SHA-256 of
-//! the embedded bytes. Development builds embed nothing and fall back to the
-//! classic sidecar / PATH lookup.
+//! the embedded bytes. Development builds embed nothing and fall back in
+//! order: a sidecar executable next to Forma.exe, an executable on `PATH`,
+//! then any cached executable in Forma's per-user cache directory.
 
 use std::{
-    env, fs, io,
+    env,
+    ffi::OsStr,
+    fs, io,
     path::{Path, PathBuf},
 };
 
@@ -28,14 +31,57 @@ const FFMPEG_FILE_NAME: &str = "ffmpeg";
 /// Resolves the FFmpeg executable used for conversions.
 ///
 /// With an embedded binary, extracts it on first use and returns the cached
-/// path. Without one (development builds), behaves exactly like
-/// `ffmpeg_sidecar::paths::ffmpeg_path`: an executable next to Forma.exe,
-/// then `ffmpeg` on PATH.
+/// path. Without one (development builds), resolves in order:
+/// 1. A sidecar executable next to Forma.exe (`ffmpeg_sidecar::paths::ffmpeg_path`).
+/// 2. An executable on `PATH`.
+/// 3. A cached executable in Forma's per-user cache directory.
+///
+/// If none exist, returns the bare `ffmpeg_sidecar::paths::ffmpeg_path` value
+/// so spawning still surfaces `ErrorKind::NotFound`.
 pub fn ffmpeg_path() -> Result<PathBuf> {
     if FFMPEG_BYTES.is_empty() {
-        return Ok(ffmpeg_sidecar::paths::ffmpeg_path());
+        return Ok(resolve_unembedded_ffmpeg_path());
     }
     ensure_extracted().context("failed to extract the embedded FFmpeg binary")
+}
+
+fn resolve_unembedded_ffmpeg_path() -> PathBuf {
+    let path_env = env::var_os("PATH");
+    let cache_dir = cache_directory();
+    resolve_unembedded_ffmpeg_path_from(
+        ffmpeg_sidecar::paths::ffmpeg_path(),
+        path_env.as_deref(),
+        &cache_dir,
+    )
+}
+
+fn resolve_unembedded_ffmpeg_path_from(
+    sidecar: PathBuf,
+    path_env: Option<&OsStr>,
+    cache_dir: &Path,
+) -> PathBuf {
+    if sidecar.is_absolute() && sidecar.is_file() {
+        return sidecar;
+    }
+
+    if let Some(path_env) = path_env {
+        for directory in env::split_paths(path_env) {
+            if directory.as_os_str().is_empty() {
+                continue;
+            }
+            let candidate = directory.join(FFMPEG_FILE_NAME);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+
+    let cached = cache_dir.join(FFMPEG_FILE_NAME);
+    if cached.is_file() {
+        return cached;
+    }
+
+    sidecar
 }
 
 fn ensure_extracted() -> Result<PathBuf> {
@@ -114,7 +160,121 @@ fn cache_directory() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use super::*;
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+    struct TestDirectory(PathBuf);
+
+    impl TestDirectory {
+        fn new() -> Self {
+            let counter = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = env::temp_dir().join(format!(
+                "forma-embedded-test-{}-{counter}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("create test directory");
+            Self(path)
+        }
+
+        fn subdir(&self, name: &str) -> PathBuf {
+            let path = self.0.join(name);
+            fs::create_dir_all(&path).expect("create test subdirectory");
+            path
+        }
+    }
+
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn create_dummy_ffmpeg(directory: &Path) -> PathBuf {
+        let path = directory.join(FFMPEG_FILE_NAME);
+        fs::write(&path, b"ffmpeg").expect("write dummy ffmpeg");
+        path
+    }
+
+    #[test]
+    fn unembedded_lookup_prefers_sidecar_over_path_and_cache() {
+        let root = TestDirectory::new();
+        let sidecar_dir = root.subdir("sidecar");
+        let path_dir = root.subdir("path");
+        let cache_dir = root.subdir("cache");
+
+        let sidecar = create_dummy_ffmpeg(&sidecar_dir);
+        let _path_exe = create_dummy_ffmpeg(&path_dir);
+        let _cache_exe = create_dummy_ffmpeg(&cache_dir);
+        let path_env = env::join_paths([&path_dir]).expect("join PATH");
+
+        let resolved =
+            resolve_unembedded_ffmpeg_path_from(sidecar.clone(), Some(&path_env), &cache_dir);
+        assert_eq!(resolved, sidecar);
+    }
+
+    #[test]
+    fn unembedded_lookup_prefers_path_over_cache() {
+        let root = TestDirectory::new();
+        let empty_path_dir = root.subdir("empty-path");
+        let path_dir = root.subdir("path");
+        let cache_dir = root.subdir("cache");
+
+        let path_exe = create_dummy_ffmpeg(&path_dir);
+        let _cache_exe = create_dummy_ffmpeg(&cache_dir);
+        let path_env = env::join_paths([&empty_path_dir, &path_dir]).expect("join PATH");
+
+        let resolved = resolve_unembedded_ffmpeg_path_from(
+            PathBuf::from("ffmpeg"),
+            Some(&path_env),
+            &cache_dir,
+        );
+        assert_eq!(resolved, path_exe);
+    }
+
+    #[test]
+    fn unembedded_lookup_uses_cache_when_sidecar_and_path_absent() {
+        let root = TestDirectory::new();
+        let empty_path_dir = root.subdir("empty-path");
+        let cache_dir = root.subdir("cache");
+
+        let cache_exe = create_dummy_ffmpeg(&cache_dir);
+        let path_env = env::join_paths([&empty_path_dir]).expect("join PATH");
+
+        let resolved_with_empty_path = resolve_unembedded_ffmpeg_path_from(
+            PathBuf::from("ffmpeg"),
+            Some(&path_env),
+            &cache_dir,
+        );
+        assert_eq!(resolved_with_empty_path, cache_exe);
+
+        let resolved_without_path =
+            resolve_unembedded_ffmpeg_path_from(PathBuf::from("ffmpeg"), None, &cache_dir);
+        assert_eq!(resolved_without_path, cache_exe);
+
+        let missing_sidecar = root.subdir("missing-sidecar").join(FFMPEG_FILE_NAME);
+        let resolved_with_missing_sidecar =
+            resolve_unembedded_ffmpeg_path_from(missing_sidecar, Some(&path_env), &cache_dir);
+        assert_eq!(resolved_with_missing_sidecar, cache_exe);
+    }
+
+    #[test]
+    fn unembedded_lookup_falls_back_to_sidecar_when_none_exist() {
+        let root = TestDirectory::new();
+        let path_dir = root.subdir("path");
+        let cache_dir = root.subdir("cache");
+
+        // A directory with the executable's name must not be treated as a binary.
+        fs::create_dir_all(path_dir.join(FFMPEG_FILE_NAME)).expect("create directory collision");
+        let path_env = env::join_paths([&path_dir]).expect("join PATH");
+
+        let sidecar = PathBuf::from("ffmpeg");
+        let resolved =
+            resolve_unembedded_ffmpeg_path_from(sidecar.clone(), Some(&path_env), &cache_dir);
+        assert_eq!(resolved, sidecar);
+    }
 
     #[test]
     fn extracted_ffmpeg_runs_version_check() {
