@@ -1,0 +1,379 @@
+name: ffmpeg-libs
+
+# Builds Forma's trimmed FFmpeg 7.1 LTS static library dev bundles
+# (include/, lib/, licenses/, manifest.json), validates them with a real C17
+# smoke-link & runtime test, and uploads versioned archives + SHA-256 checksums.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (optional; defaults to ffmpeg-libs-<ffmpeg_version>)"
+        required: false
+        default: ""
+        type: string
+      publish_release:
+        description: "Publish/update a GitHub Release with the built archives"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive_ext: zip
+          # Future cross-platform targets (uncomment when macOS/Linux support lands):
+          # - target: aarch64-apple-darwin
+          #   os: macos-latest
+          #   archive_ext: tar.gz
+          # - target: x86_64-unknown-linux-gnu
+          #   os: ubuntu-latest
+          #   archive_ext: tar.gz
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Read pinned FFmpeg version
+        id: meta
+        shell: bash
+        run: |
+          ffmpeg_version="$(bash scripts/build-ffmpeg-libs.sh --print-version)"
+          if [ -z "$ffmpeg_version" ]; then
+            echo "Failed to read pinned FFmpeg version from scripts/build-ffmpeg-libs.sh" >&2
+            exit 1
+          fi
+          echo "ffmpeg_version=${ffmpeg_version}" >> "$GITHUB_OUTPUT"
+          echo "Pinned FFmpeg version: ${ffmpeg_version}"
+
+      # -----------------------------------------------------------------------
+      # Windows x64 MSVC toolchain + MSYS2 environment
+      # -----------------------------------------------------------------------
+      - name: Set up MSVC x64 Developer Shell
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Set up MSBuild
+        if: runner.os == 'Windows'
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Install native Windows nasm, meson, and ninja
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          choco install nasm --no-progress --yes
+          if (Test-Path 'C:\Program Files\NASM') {
+            'C:\Program Files\NASM' | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+            $env:PATH = "C:\Program Files\NASM;$env:PATH"
+          }
+
+          python -m pip install --upgrade pip meson ninja
+          $pyScripts = python -c "import sysconfig; print(sysconfig.get_path('scripts'))"
+          if ($pyScripts -and (Test-Path $pyScripts)) {
+            $pyScripts | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+            $env:PATH = "$pyScripts;$env:PATH"
+          }
+
+          Write-Host "cl:      $((Get-Command cl.exe).Source)"
+          Write-Host "link:    $((Get-Command link.exe).Source)"
+          Write-Host "msbuild: $((Get-Command msbuild.exe).Source)"
+          Write-Host "cmake:   $(cmake --version | Select-Object -First 1)"
+          Write-Host "nasm:    $(nasm -v)"
+          Write-Host "meson:   $(meson --version)"
+          Write-Host "ninja:   $(ninja --version)"
+
+      - name: Set up MSYS2
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MSYS
+          update: true
+          path-type: inherit
+          install: >-
+            make
+            diffutils
+            tar
+            xz
+            gzip
+            bzip2
+            patch
+            perl
+            pkgconf
+            curl
+            git
+
+      # -----------------------------------------------------------------------
+      # Future macOS / Linux toolchain setup (extensible matrix hooks)
+      # -----------------------------------------------------------------------
+      - name: Install macOS build dependencies
+        if: runner.os == 'macOS'
+        shell: bash
+        run: brew install cmake ninja meson nasm pkg-config
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build meson nasm pkg-config curl tar xz-utils git
+
+      # -----------------------------------------------------------------------
+      # Source tarball cache
+      # -----------------------------------------------------------------------
+      - name: Cache upstream source tarballs
+        uses: actions/cache@v4
+        with:
+          path: .work/ffmpeg-sources
+          key: ffmpeg-sources-${{ hashFiles('scripts/build-ffmpeg-libs.sh') }}
+          restore-keys: |
+            ffmpeg-sources-
+
+      # -----------------------------------------------------------------------
+      # Build trimmed static FFmpeg & external C libraries
+      # -----------------------------------------------------------------------
+      - name: Build trimmed FFmpeg static libs (Windows MSVC /MD)
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: |
+          bash scripts/build-ffmpeg-libs.sh \
+            --target "${{ matrix.target }}" \
+            --output "dist/ffmpeg-libs/${{ matrix.target }}" \
+            --work-dir ".work/ffmpeg-build/${{ matrix.target }}" \
+            --cache-dir ".work/ffmpeg-sources"
+
+      - name: Build trimmed FFmpeg static libs (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          bash scripts/build-ffmpeg-libs.sh \
+            --target "${{ matrix.target }}" \
+            --output "dist/ffmpeg-libs/${{ matrix.target }}" \
+            --work-dir ".work/ffmpeg-build/${{ matrix.target }}" \
+            --cache-dir ".work/ffmpeg-sources"
+
+      # -----------------------------------------------------------------------
+      # Real C17 smoke-link & runtime test using manifest.json
+      # -----------------------------------------------------------------------
+      - name: C17 smoke-link and runtime verification (Windows MSVC /MD)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          $bundleDir = (Resolve-Path "dist/ffmpeg-libs/${{ matrix.target }}").Path
+          $includeDir = Join-Path $bundleDir 'include'
+          $libDir = Join-Path $bundleDir 'lib'
+          $manifestPath = Join-Path $bundleDir 'manifest.json'
+
+          $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+          if ($manifest.crt -ne '/MD') {
+            throw "Expected manifest CRT '/MD', got '$($manifest.crt)'"
+          }
+
+          $linkArgs = @()
+          foreach ($lib in $manifest.link_libs) {
+            $linkArgs += "$lib.lib"
+          }
+          foreach ($sysLib in $manifest.system_libs) {
+            $linkArgs += "$sysLib.lib"
+          }
+
+          $smokeDir = Join-Path $env:RUNNER_TEMP 'ffmpeg-smoke'
+          New-Item -ItemType Directory -Path $smokeDir -Force | Out-Null
+          $smokeObj = Join-Path $smokeDir 'ffmpeg-smoke-test.obj'
+          $smokeExe = Join-Path $smokeDir 'ffmpeg-smoke-test.exe'
+
+          Write-Host "Linking C17 smoke test with: $($linkArgs -join ' ')"
+          & cl.exe /nologo /std:c17 /MD /W3 "/I$includeDir" `
+            "scripts/ffmpeg-smoke-test.c" `
+            "/Fo:$smokeObj" `
+            "/Fe:$smokeExe" `
+            /link "/LIBPATH:$libDir" @linkArgs
+          if ($LASTEXITCODE -ne 0) {
+            throw "cl.exe C17 smoke-link failed with exit code $LASTEXITCODE"
+          }
+
+          Write-Host "Running C17 smoke test executable..."
+          & $smokeExe
+          if ($LASTEXITCODE -ne 0) {
+            throw "ffmpeg-smoke-test.exe failed with exit code $LASTEXITCODE"
+          }
+
+          # Report per-library and total static library size
+          $libs = Get-ChildItem -LiteralPath $libDir -Filter '*.lib' | Sort-Object Length -Descending
+          $totalBytes = ($libs | Measure-Object -Property Length -Sum).Sum
+          $totalMiB = [Math]::Round($totalBytes / 1MB, 2)
+
+          Write-Host ""
+          Write-Host "=== Static library sizes (${{ matrix.target }}) ==="
+          foreach ($item in $libs) {
+            $kib = [Math]::Round($item.Length / 1KB, 1)
+            Write-Host ("  {0,-18} {1,10:N0} bytes ({2,7:N1} KiB)" -f $item.Name, $item.Length, $kib)
+          }
+          Write-Host ("  {0,-18} {1,10:N0} bytes ({2:N2} MiB)" -f 'TOTAL', $totalBytes, $totalMiB)
+
+          @(
+            "### FFmpeg $($manifest.ffmpeg_version) Static Bundle (${{ matrix.target }})"
+            ""
+            "- **CRT**: ``$($manifest.crt)``"
+            "- **Total ``lib/*.lib`` size**: **$totalMiB MiB** ($totalBytes bytes across $($libs.Count) static archives)"
+            "- **C17 smoke-link & runtime test**: PASSED"
+          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      - name: C17 smoke-link and runtime verification (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle_dir="$(cd "dist/ffmpeg-libs/${{ matrix.target }}" && pwd)"
+          link_flags="$(python3 - "$bundle_dir/manifest.json" <<'PY'
+          import json, sys
+          m = json.load(open(sys.argv[1]))
+          flags = [f"-l{x}" for x in m["link_libs"]] + [f"-l{x}" for x in m["system_libs"]]
+          print(" ".join(flags))
+          PY
+          )"
+          smoke_bin="${RUNNER_TEMP}/ffmpeg-smoke-test"
+          cc -std=c17 -O2 -Wall -I"${bundle_dir}/include" \
+            scripts/ffmpeg-smoke-test.c \
+            -L"${bundle_dir}/lib" ${link_flags} \
+            -o "${smoke_bin}"
+          "${smoke_bin}"
+          total_bytes="$(find "${bundle_dir}/lib" -maxdepth 1 -name '*.a' -exec wc -c {} + | tail -n 1 | awk '{print $1}')"
+          echo "Total lib/*.a size: ${total_bytes} bytes"
+
+      # -----------------------------------------------------------------------
+      # Package archive + SHA-256 checksum & self-test fetch script
+      # -----------------------------------------------------------------------
+      - name: Package bundle archive and SHA-256 (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          $ffmpegVersion = '${{ steps.meta.outputs.ffmpeg_version }}'
+          $target = '${{ matrix.target }}'
+          $bundleDir = (Resolve-Path "dist/ffmpeg-libs/$target").Path
+          $outDir = (Resolve-Path 'dist').Path
+          $archiveName = "Forma-ffmpeg-libs-$target-$ffmpegVersion.zip"
+          $archivePath = Join-Path $outDir $archiveName
+          $checksumPath = "$archivePath.sha256"
+
+          if (Test-Path -LiteralPath $archivePath) {
+            Remove-Item -LiteralPath $archivePath -Force
+          }
+
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          [System.IO.Compression.ZipFile]::CreateFromDirectory($bundleDir, $archivePath)
+
+          $stream = [System.IO.File]::OpenRead($archivePath)
+          try {
+            $hash = [System.BitConverter]::ToString(
+              [System.Security.Cryptography.SHA256]::Create().ComputeHash($stream)
+            ).Replace('-', '').ToLowerInvariant()
+          }
+          finally {
+            $stream.Dispose()
+          }
+
+          Set-Content -LiteralPath $checksumPath -Value "$hash  $archiveName" -Encoding Ascii
+          Write-Host "Packaged: $archivePath"
+          Write-Host "SHA-256:  $hash"
+
+          # End-to-end verification of scripts/fetch-ffmpeg-libs.ps1 against the packaged archive
+          $fetchDest = Join-Path $env:RUNNER_TEMP 'fetch-verify'
+          ./scripts/fetch-ffmpeg-libs.ps1 -ArchivePath $archivePath -Target $target -Destination $fetchDest -Force
+          Remove-Item -LiteralPath $fetchDest -Recurse -Force
+
+      - name: Package bundle archive and SHA-256 (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ffmpeg_version="${{ steps.meta.outputs.ffmpeg_version }}"
+          target="${{ matrix.target }}"
+          archive_name="Forma-ffmpeg-libs-${target}-${ffmpeg_version}.tar.gz"
+          archive_path="dist/${archive_name}"
+          tar -czf "${archive_path}" -C "dist/ffmpeg-libs/${target}" .
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd dist && sha256sum "${archive_name}" > "${archive_name}.sha256")
+          else
+            (cd dist && shasum -a 256 "${archive_name}" > "${archive_name}.sha256")
+          fi
+          cat "${archive_path}.sha256"
+
+      - name: Upload bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Forma-ffmpeg-libs-${{ matrix.target }}-${{ steps.meta.outputs.ffmpeg_version }}
+          path: |
+            dist/Forma-ffmpeg-libs-${{ matrix.target }}-${{ steps.meta.outputs.ffmpeg_version }}.${{ matrix.archive_ext }}
+            dist/Forma-ffmpeg-libs-${{ matrix.target }}-${{ steps.meta.outputs.ffmpeg_version }}.${{ matrix.archive_ext }}.sha256
+            dist/ffmpeg-libs/${{ matrix.target }}/manifest.json
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: ${{ inputs.publish_release }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download built bundle artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          pattern: Forma-ffmpeg-libs-*
+          merge-multiple: true
+
+      - name: Resolve release tag and FFmpeg version
+        id: release_meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          ffmpeg_version="$(python3 -c 'import json; print(json.load(open("release-artifacts/manifest.json"))["ffmpeg_version"])')"
+          tag="${{ inputs.tag }}"
+          if [ -z "$tag" ]; then
+            tag="ffmpeg-libs-${ffmpeg_version}"
+          fi
+          echo "ffmpeg_version=${ffmpeg_version}" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          ls -lh release-artifacts
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.release_meta.outputs.tag }}
+          name: FFmpeg ${{ steps.release_meta.outputs.ffmpeg_version }} Trimmed Static Libs
+          draft: false
+          prerelease: false
+          body: |
+            Prebuilt trimmed FFmpeg ${{ steps.release_meta.outputs.ffmpeg_version }} LTS static library dev bundles for Forma.
+
+            - Static libraries only (`libavfilter`, `libavformat`, `libavcodec`, `libswscale`, `libswresample`, `libavutil` + external static C codecs)
+            - Windows x64 MSVC built strictly with dynamic release CRT (`/MD`) for Rust `x86_64-pc-windows-msvc`
+            - Includes `include/`, `lib/`, `licenses/` (GPLv2+ & third-party notices), and `manifest.json`
+            - Verified with C17 static smoke-link & runtime tests in CI
+
+            Fetch locally with:
+            ```powershell
+            ./scripts/fetch-ffmpeg-libs.ps1 -Version ${{ steps.release_meta.outputs.ffmpeg_version }} -Tag ${{ steps.release_meta.outputs.tag }}
+            ```
+          files: |
+            release-artifacts/Forma-ffmpeg-libs-*
