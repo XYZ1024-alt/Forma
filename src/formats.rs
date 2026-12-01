@@ -97,37 +97,9 @@ pub const QUALITY_PRESETS: &[QualityPreset] = &[
     QualityPreset::Compact,
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum ResolutionPreset {
-    #[default]
-    Original,
-    P1080,
-    P720,
-    P480,
-}
-
-pub const RESOLUTION_PRESETS: &[ResolutionPreset] = &[
-    ResolutionPreset::Original,
-    ResolutionPreset::P1080,
-    ResolutionPreset::P720,
-    ResolutionPreset::P480,
-];
-
-impl ResolutionPreset {
-    pub const fn max_width(self) -> Option<u32> {
-        match self {
-            Self::Original => None,
-            Self::P1080 => Some(1920),
-            Self::P720 => Some(1280),
-            Self::P480 => Some(854),
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ConversionOptions {
     pub quality: QualityPreset,
-    pub resolution: ResolutionPreset,
     pub output_dir: Option<PathBuf>,
 }
 
@@ -216,10 +188,6 @@ impl OutputFormat {
         }
     }
 
-    pub const fn supports_resolution(self, _input_kind: MediaKind) -> bool {
-        !matches!(self.kind(), MediaKind::Audio)
-    }
-
     pub const fn tracks_duration_progress(self, input_kind: MediaKind) -> bool {
         !matches!(input_kind, MediaKind::Image)
     }
@@ -228,19 +196,14 @@ impl OutputFormat {
         let mut args = Vec::new();
 
         if self.is_animated_gif(input_kind) {
-            let (fps, max_colors) = match options.quality {
-                QualityPreset::High => (15, 256),
-                QualityPreset::Standard => (12, 192),
-                QualityPreset::Compact => (8, 128),
+            let (max_width, fps, max_colors) = match options.quality {
+                QualityPreset::High => (720, 15, 256),
+                QualityPreset::Standard => (480, 12, 192),
+                QualityPreset::Compact => (360, 8, 128),
             };
-            let filtergraph = match options.resolution.max_width() {
-                Some(max_width) => format!(
-                    "fps={fps},scale='min({max_width},iw)':-1:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors={max_colors}[p];[s1][p]paletteuse"
-                ),
-                None => format!(
-                    "fps={fps},split[s0][s1];[s0]palettegen=max_colors={max_colors}[p];[s1][p]paletteuse"
-                ),
-            };
+            let filtergraph = format!(
+                "fps={fps},scale='min({max_width},iw)':-1:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors={max_colors}[p];[s1][p]paletteuse"
+            );
 
             push_args(&mut args, &["-map", "0:v:0", "-an", "-vf"]);
             args.push(filtergraph);
@@ -251,19 +214,9 @@ impl OutputFormat {
         match self.kind() {
             MediaKind::Image => {
                 push_args(&mut args, &["-map", "0:v:0", "-frames:v", "1", "-an"]);
-                if let Some(max_width) = options.resolution.max_width() {
-                    args.push("-vf".to_owned());
-                    args.push(format!("scale='min({max_width},iw)':-1:flags=lanczos"));
-                }
             }
             MediaKind::Video => {
                 push_args(&mut args, &["-map", "0:v:0", "-map", "0:a?"]);
-                if let Some(max_width) = options.resolution.max_width() {
-                    args.push("-vf".to_owned());
-                    args.push(format!(
-                        "scale='trunc(min({max_width},iw)/2)*2':-2:flags=lanczos"
-                    ));
-                }
             }
             MediaKind::Audio => {
                 push_args(&mut args, &["-vn", "-map", "0:a:0"]);
@@ -703,14 +656,12 @@ mod tests {
     }
 
     #[test]
-    fn preset_defaults_and_resolution_widths_match_contract() {
+    fn preset_defaults_match_contract() {
         assert_eq!(QualityPreset::default(), QualityPreset::Standard);
-        assert_eq!(ResolutionPreset::default(), ResolutionPreset::Original);
         assert_eq!(
             ConversionOptions::default(),
             ConversionOptions {
                 quality: QualityPreset::Standard,
-                resolution: ResolutionPreset::Original,
                 output_dir: None,
             }
         );
@@ -723,20 +674,6 @@ mod tests {
                 QualityPreset::Compact
             ]
         );
-        assert_eq!(
-            RESOLUTION_PRESETS,
-            &[
-                ResolutionPreset::Original,
-                ResolutionPreset::P1080,
-                ResolutionPreset::P720,
-                ResolutionPreset::P480,
-            ]
-        );
-
-        assert_eq!(ResolutionPreset::Original.max_width(), None);
-        assert_eq!(ResolutionPreset::P1080.max_width(), Some(1920));
-        assert_eq!(ResolutionPreset::P720.max_width(), Some(1280));
-        assert_eq!(ResolutionPreset::P480.max_width(), Some(854));
     }
 
     #[test]
@@ -773,18 +710,6 @@ mod tests {
         for format in [OutputFormat::Wav, OutputFormat::Flac] {
             assert!(!format.supports_quality(MediaKind::Audio));
             assert!(!format.supports_quality(MediaKind::Video));
-        }
-
-        for format in IMAGE_FORMATS {
-            assert!(format.supports_resolution(MediaKind::Image));
-        }
-        for format in VIDEO_FORMATS {
-            assert!(format.supports_resolution(MediaKind::Video));
-        }
-        assert!(OutputFormat::Gif.supports_resolution(MediaKind::Video));
-        for format in AUDIO_FORMATS {
-            assert!(!format.supports_resolution(MediaKind::Audio));
-            assert!(!format.supports_resolution(MediaKind::Video));
         }
 
         for format in IMAGE_FORMATS {
@@ -1085,7 +1010,7 @@ mod tests {
                     "0:v:0",
                     "-an",
                     "-vf",
-                    "fps=12,split[s0][s1];[s0]palettegen=max_colors=192[p];[s1][p]paletteuse",
+                    "fps=12,scale='min(480,iw)':-1:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=192[p];[s1][p]paletteuse",
                     "-c:v",
                     "gif",
                     "-loop",
@@ -1135,28 +1060,28 @@ mod tests {
     }
 
     #[test]
-    fn ffmpeg_args_apply_quality_presets_and_resolution_scaling() {
-        let high_1080 = ConversionOptions {
+    fn ffmpeg_args_apply_quality_presets_and_couple_gif_dimensions() {
+        let high = ConversionOptions {
             quality: QualityPreset::High,
-            resolution: ResolutionPreset::P1080,
             output_dir: None,
         };
-        let compact_480 = ConversionOptions {
+        let standard = ConversionOptions {
+            quality: QualityPreset::Standard,
+            output_dir: None,
+        };
+        let compact = ConversionOptions {
             quality: QualityPreset::Compact,
-            resolution: ResolutionPreset::P480,
             output_dir: None,
         };
 
         assert_eq!(
-            OutputFormat::Jpg.ffmpeg_args(MediaKind::Image, &high_1080),
+            OutputFormat::Jpg.ffmpeg_args(MediaKind::Image, &high),
             string_vec(&[
                 "-map",
                 "0:v:0",
                 "-frames:v",
                 "1",
                 "-an",
-                "-vf",
-                "scale='min(1920,iw)':-1:flags=lanczos",
                 "-c:v",
                 "mjpeg",
                 "-q:v",
@@ -1164,15 +1089,13 @@ mod tests {
             ])
         );
         assert_eq!(
-            OutputFormat::Webp.ffmpeg_args(MediaKind::Image, &compact_480),
+            OutputFormat::Webp.ffmpeg_args(MediaKind::Image, &compact),
             string_vec(&[
                 "-map",
                 "0:v:0",
                 "-frames:v",
                 "1",
                 "-an",
-                "-vf",
-                "scale='min(854,iw)':-1:flags=lanczos",
                 "-c:v",
                 "libwebp",
                 "-quality",
@@ -1181,13 +1104,13 @@ mod tests {
         );
 
         assert_eq!(
-            OutputFormat::Gif.ffmpeg_args(MediaKind::Video, &high_1080),
+            OutputFormat::Gif.ffmpeg_args(MediaKind::Video, &high),
             string_vec(&[
                 "-map",
                 "0:v:0",
                 "-an",
                 "-vf",
-                "fps=15,scale='min(1920,iw)':-1:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=256[p];[s1][p]paletteuse",
+                "fps=15,scale='min(720,iw)':-1:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=256[p];[s1][p]paletteuse",
                 "-c:v",
                 "gif",
                 "-loop",
@@ -1195,13 +1118,27 @@ mod tests {
             ])
         );
         assert_eq!(
-            OutputFormat::Gif.ffmpeg_args(MediaKind::Video, &compact_480),
+            OutputFormat::Gif.ffmpeg_args(MediaKind::Video, &standard),
             string_vec(&[
                 "-map",
                 "0:v:0",
                 "-an",
                 "-vf",
-                "fps=8,scale='min(854,iw)':-1:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=128[p];[s1][p]paletteuse",
+                "fps=12,scale='min(480,iw)':-1:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=192[p];[s1][p]paletteuse",
+                "-c:v",
+                "gif",
+                "-loop",
+                "0",
+            ])
+        );
+        assert_eq!(
+            OutputFormat::Gif.ffmpeg_args(MediaKind::Video, &compact),
+            string_vec(&[
+                "-map",
+                "0:v:0",
+                "-an",
+                "-vf",
+                "fps=8,scale='min(360,iw)':-1:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=128[p];[s1][p]paletteuse",
                 "-c:v",
                 "gif",
                 "-loop",
@@ -1210,14 +1147,12 @@ mod tests {
         );
 
         assert_eq!(
-            OutputFormat::Mp4.ffmpeg_args(MediaKind::Video, &high_1080),
+            OutputFormat::Mp4.ffmpeg_args(MediaKind::Video, &high),
             string_vec(&[
                 "-map",
                 "0:v:0",
                 "-map",
                 "0:a?",
-                "-vf",
-                "scale='trunc(min(1920,iw)/2)*2':-2:flags=lanczos",
                 "-c:v",
                 "libx264",
                 "-preset",
@@ -1235,14 +1170,12 @@ mod tests {
             ])
         );
         assert_eq!(
-            OutputFormat::Webm.ffmpeg_args(MediaKind::Video, &compact_480),
+            OutputFormat::Webm.ffmpeg_args(MediaKind::Video, &compact),
             string_vec(&[
                 "-map",
                 "0:v:0",
                 "-map",
                 "0:a?",
-                "-vf",
-                "scale='trunc(min(854,iw)/2)*2':-2:flags=lanczos",
                 "-c:v",
                 "libvpx-vp9",
                 "-crf",
@@ -1256,14 +1189,12 @@ mod tests {
             ])
         );
         assert_eq!(
-            OutputFormat::Avi.ffmpeg_args(MediaKind::Video, &high_1080),
+            OutputFormat::Avi.ffmpeg_args(MediaKind::Video, &high),
             string_vec(&[
                 "-map",
                 "0:v:0",
                 "-map",
                 "0:a?",
-                "-vf",
-                "scale='trunc(min(1920,iw)/2)*2':-2:flags=lanczos",
                 "-c:v",
                 "mpeg4",
                 "-q:v",
@@ -1275,66 +1206,75 @@ mod tests {
             ])
         );
         assert_eq!(
-            OutputFormat::Mkv.ffmpeg_args(MediaKind::Video, &compact_480),
+            OutputFormat::Mkv.ffmpeg_args(MediaKind::Video, &compact),
             string_vec(&[
-                "-map",
-                "0:v:0",
-                "-map",
-                "0:a?",
-                "-vf",
-                "scale='trunc(min(854,iw)/2)*2':-2:flags=lanczos",
-                "-c:v",
-                "libx264",
-                "-preset",
-                "veryfast",
-                "-crf",
-                "28",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "96k",
+                "-map", "0:v:0", "-map", "0:a?", "-c:v", "libx264", "-preset", "veryfast", "-crf",
+                "28", "-c:a", "aac", "-b:a", "96k",
             ])
         );
 
-        // Video -> Audio extraction ignores resolution and uses audio quality presets.
+        for preset in QUALITY_PRESETS {
+            let options = ConversionOptions {
+                quality: *preset,
+                output_dir: None,
+            };
+            for format in IMAGE_FORMATS {
+                let args = format.ffmpeg_args(MediaKind::Image, &options);
+                assert!(
+                    !args.iter().any(|arg| arg == "-vf"),
+                    "Image -> {} ({preset:?}) should omit -vf",
+                    format.label()
+                );
+            }
+            for format in VIDEO_FORMATS {
+                let args = format.ffmpeg_args(MediaKind::Video, &options);
+                assert!(
+                    !args.iter().any(|arg| arg == "-vf"),
+                    "Video -> {} ({preset:?}) should omit -vf",
+                    format.label()
+                );
+            }
+        }
+
+        // Video -> Audio extraction uses audio quality presets without video filters.
         assert_eq!(
-            OutputFormat::Mp3.ffmpeg_args(MediaKind::Video, &high_1080),
+            OutputFormat::Mp3.ffmpeg_args(MediaKind::Video, &high),
             string_vec(&["-vn", "-map", "0:a:0", "-c:a", "libmp3lame", "-b:a", "320k"])
         );
         assert_eq!(
-            OutputFormat::Mp3.ffmpeg_args(MediaKind::Audio, &compact_480),
+            OutputFormat::Mp3.ffmpeg_args(MediaKind::Audio, &compact),
             string_vec(&["-vn", "-map", "0:a:0", "-c:a", "libmp3lame", "-b:a", "128k"])
         );
         assert_eq!(
-            OutputFormat::M4a.ffmpeg_args(MediaKind::Video, &high_1080),
+            OutputFormat::M4a.ffmpeg_args(MediaKind::Video, &high),
             string_vec(&["-vn", "-map", "0:a:0", "-c:a", "aac", "-b:a", "256k"])
         );
         assert_eq!(
-            OutputFormat::M4a.ffmpeg_args(MediaKind::Audio, &compact_480),
+            OutputFormat::M4a.ffmpeg_args(MediaKind::Audio, &compact),
             string_vec(&["-vn", "-map", "0:a:0", "-c:a", "aac", "-b:a", "128k"])
         );
         assert_eq!(
-            OutputFormat::Ogg.ffmpeg_args(MediaKind::Audio, &high_1080),
+            OutputFormat::Ogg.ffmpeg_args(MediaKind::Audio, &high),
             string_vec(&["-vn", "-map", "0:a:0", "-c:a", "libvorbis", "-q:a", "7"])
         );
         assert_eq!(
-            OutputFormat::Ogg.ffmpeg_args(MediaKind::Audio, &compact_480),
+            OutputFormat::Ogg.ffmpeg_args(MediaKind::Audio, &compact),
             string_vec(&["-vn", "-map", "0:a:0", "-c:a", "libvorbis", "-q:a", "3"])
         );
         assert_eq!(
-            OutputFormat::Opus.ffmpeg_args(MediaKind::Audio, &high_1080),
+            OutputFormat::Opus.ffmpeg_args(MediaKind::Audio, &high),
             string_vec(&["-vn", "-map", "0:a:0", "-c:a", "libopus", "-b:a", "192k"])
         );
         assert_eq!(
-            OutputFormat::Opus.ffmpeg_args(MediaKind::Audio, &compact_480),
+            OutputFormat::Opus.ffmpeg_args(MediaKind::Audio, &compact),
             string_vec(&["-vn", "-map", "0:a:0", "-c:a", "libopus", "-b:a", "96k"])
         );
         assert_eq!(
-            OutputFormat::Flac.ffmpeg_args(MediaKind::Video, &compact_480),
+            OutputFormat::Flac.ffmpeg_args(MediaKind::Video, &compact),
             string_vec(&["-vn", "-map", "0:a:0", "-c:a", "flac"])
         );
         assert_eq!(
-            OutputFormat::Wav.ffmpeg_args(MediaKind::Video, &high_1080),
+            OutputFormat::Wav.ffmpeg_args(MediaKind::Video, &high),
             string_vec(&["-vn", "-map", "0:a:0", "-c:a", "pcm_s16le"])
         );
     }

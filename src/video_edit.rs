@@ -6,11 +6,10 @@ use std::{
     thread,
 };
 
-use eframe::egui;
-
 use crate::{
     embedded,
     formats::{OutputFormat, QualityPreset, detect_video_format, video_encoder_args},
+    notify::UiNotifier,
 };
 
 pub const THUMBNAIL_WIDTH: usize = 152;
@@ -479,12 +478,12 @@ pub fn spawn_video_probe(
     request_id: u64,
     input: PathBuf,
     tx: Sender<ProbeEvent>,
-    repaint: egui::Context,
+    notifier: UiNotifier,
 ) {
     thread::spawn(move || {
         let event = probe_video_sync(request_id, &input);
         if tx.send(event).is_ok() {
-            repaint.request_repaint();
+            notifier.notify();
         }
     });
 }
@@ -695,7 +694,7 @@ pub fn spawn_thumbnail_extract(
     timestamp_secs: f64,
     duration_secs: f64,
     tx: Sender<ThumbnailEvent>,
-    repaint: egui::Context,
+    notifier: UiNotifier,
 ) {
     thread::spawn(move || {
         let result = extract_thumbnail_sync(&input, timestamp_secs, duration_secs);
@@ -707,7 +706,7 @@ pub fn spawn_thumbnail_extract(
             })
             .is_ok()
         {
-            repaint.request_repaint();
+            notifier.notify();
         }
     });
 }

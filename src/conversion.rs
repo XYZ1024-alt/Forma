@@ -11,7 +11,6 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, anyhow};
-use eframe::egui;
 use ffmpeg_sidecar::{
     child::FfmpegChild,
     command::FfmpegCommand,
@@ -25,6 +24,7 @@ use crate::{
         ConversionOptions, MediaKind, OutputFormat, publish_output_with_suffix,
         temporary_output_path,
     },
+    notify::UiNotifier,
     video_edit::{BuiltFfmpegArgs, VideoEditSettings, VideoMetadata},
 };
 
@@ -132,7 +132,7 @@ struct FileJob<'a> {
 struct WorkerContext<'a> {
     ffmpeg_path: &'a Path,
     event_tx: &'a Sender<ConversionEvent>,
-    repaint: &'a egui::Context,
+    notifier: &'a UiNotifier,
     cancel_requested: &'a AtomicBool,
     stdin: &'a Mutex<Option<ChildStdin>>,
     active_watchdog: &'a Mutex<Option<Sender<WatchdogCommand>>>,
@@ -200,15 +200,12 @@ where
     }
 }
 
-pub fn spawn_conversion(
-    request: BatchConversionRequest,
-    repaint: egui::Context,
-) -> ConversionHandle {
+pub fn spawn_conversion(request: BatchConversionRequest, notifier: UiNotifier) -> ConversionHandle {
     spawn_worker_handle(move |channels| {
         run_worker(
             request,
             channels.event_tx,
-            repaint,
+            notifier,
             channels.cancel_requested,
             channels.stdin,
             channels.active_watchdog,
@@ -216,12 +213,12 @@ pub fn spawn_conversion(
     })
 }
 
-pub fn spawn_video_edit(request: VideoEditRequest, repaint: egui::Context) -> ConversionHandle {
+pub fn spawn_video_edit(request: VideoEditRequest, notifier: UiNotifier) -> ConversionHandle {
     spawn_worker_handle(move |channels| {
         run_video_edit_worker(
             request,
             channels.event_tx,
-            repaint,
+            notifier,
             channels.cancel_requested,
             channels.stdin,
             channels.active_watchdog,
@@ -286,7 +283,7 @@ impl Drop for ConversionHandle {
 fn run_worker(
     request: BatchConversionRequest,
     event_tx: Sender<ConversionEvent>,
-    repaint: egui::Context,
+    notifier: UiNotifier,
     cancel_requested: Arc<AtomicBool>,
     stdin: Arc<Mutex<Option<ChildStdin>>>,
     active_watchdog: Arc<Mutex<Option<Sender<WatchdogCommand>>>>,
@@ -296,7 +293,7 @@ fn run_worker(
     if total == 0 {
         send_completed_summary(
             &event_tx,
-            &repaint,
+            &notifier,
             BatchSummary {
                 total,
                 succeeded: Vec::new(),
@@ -310,7 +307,7 @@ fn run_worker(
     if cancel_requested.load(Ordering::SeqCst) {
         send_completed_summary(
             &event_tx,
-            &repaint,
+            &notifier,
             BatchSummary {
                 total,
                 succeeded: Vec::new(),
@@ -324,7 +321,7 @@ fn run_worker(
     if let Err(error) = validate_output_dir(request.options.output_dir.as_deref()) {
         send_single_failure(
             &event_tx,
-            &repaint,
+            &notifier,
             total,
             request.items[0].input.clone(),
             ConversionFailure::Other(format!("{error:#}")),
@@ -337,7 +334,7 @@ fn run_worker(
         Err(error) => {
             send_single_failure(
                 &event_tx,
-                &repaint,
+                &notifier,
                 total,
                 request.items[0].input.clone(),
                 ConversionFailure::Other(format!("{error:#}")),
@@ -349,7 +346,7 @@ fn run_worker(
     let ctx = WorkerContext {
         ffmpeg_path: &ffmpeg_path,
         event_tx: &event_tx,
-        repaint: &repaint,
+        notifier: &notifier,
         cancel_requested: &cancel_requested,
         stdin: &stdin,
         active_watchdog: &active_watchdog,
@@ -373,13 +370,13 @@ fn run_worker(
         .collect::<Vec<_>>();
 
     let summary = execute_jobs(&ctx, &jobs);
-    send_completed_summary(&event_tx, &repaint, summary);
+    send_completed_summary(&event_tx, &notifier, summary);
 }
 
 fn run_video_edit_worker(
     request: VideoEditRequest,
     event_tx: Sender<ConversionEvent>,
-    repaint: egui::Context,
+    notifier: UiNotifier,
     cancel_requested: Arc<AtomicBool>,
     stdin: Arc<Mutex<Option<ChildStdin>>>,
     active_watchdog: Arc<Mutex<Option<Sender<WatchdogCommand>>>>,
@@ -389,7 +386,7 @@ fn run_video_edit_worker(
     if cancel_requested.load(Ordering::SeqCst) {
         send_completed_summary(
             &event_tx,
-            &repaint,
+            &notifier,
             BatchSummary {
                 total: TOTAL,
                 succeeded: Vec::new(),
@@ -406,7 +403,7 @@ fn run_video_edit_worker(
     {
         send_single_failure(
             &event_tx,
-            &repaint,
+            &notifier,
             TOTAL,
             request.input,
             ConversionFailure::Other(format!(
@@ -422,7 +419,7 @@ fn run_video_edit_worker(
     if let Err(error) = validate_output_dir(request.settings.output_dir.as_deref()) {
         send_single_failure(
             &event_tx,
-            &repaint,
+            &notifier,
             TOTAL,
             request.input,
             ConversionFailure::Other(format!("{error:#}")),
@@ -435,7 +432,7 @@ fn run_video_edit_worker(
         Err(error) => {
             send_single_failure(
                 &event_tx,
-                &repaint,
+                &notifier,
                 TOTAL,
                 request.input,
                 ConversionFailure::Other(format!("{error:#}")),
@@ -453,7 +450,7 @@ fn run_video_edit_worker(
     let ctx = WorkerContext {
         ffmpeg_path: &ffmpeg_path,
         event_tx: &event_tx,
-        repaint: &repaint,
+        notifier: &notifier,
         cancel_requested: &cancel_requested,
         stdin: &stdin,
         active_watchdog: &active_watchdog,
@@ -471,7 +468,7 @@ fn run_video_edit_worker(
     };
 
     let summary = execute_jobs(&ctx, &[job]);
-    send_completed_summary(&event_tx, &repaint, summary);
+    send_completed_summary(&event_tx, &notifier, summary);
 }
 
 fn execute_jobs(ctx: &WorkerContext<'_>, jobs: &[FileJob<'_>]) -> BatchSummary {
@@ -488,7 +485,7 @@ fn execute_jobs(ctx: &WorkerContext<'_>, jobs: &[FileJob<'_>]) -> BatchSummary {
 
         send_event(
             ctx.event_tx,
-            ctx.repaint,
+            ctx.notifier,
             ConversionEvent::FileStarted {
                 index,
                 total,
@@ -497,7 +494,7 @@ fn execute_jobs(ctx: &WorkerContext<'_>, jobs: &[FileJob<'_>]) -> BatchSummary {
         );
         send_event(
             ctx.event_tx,
-            ctx.repaint,
+            ctx.notifier,
             ConversionEvent::Progress {
                 index,
                 total,
@@ -533,22 +530,22 @@ fn execute_jobs(ctx: &WorkerContext<'_>, jobs: &[FileJob<'_>]) -> BatchSummary {
 
 fn send_completed_summary(
     event_tx: &Sender<ConversionEvent>,
-    repaint: &egui::Context,
+    notifier: &UiNotifier,
     summary: BatchSummary,
 ) {
-    send_event(event_tx, repaint, ConversionEvent::Completed(summary));
+    send_event(event_tx, notifier, ConversionEvent::Completed(summary));
 }
 
 fn send_single_failure(
     event_tx: &Sender<ConversionEvent>,
-    repaint: &egui::Context,
+    notifier: &UiNotifier,
     total: usize,
     input: PathBuf,
     failure: ConversionFailure,
 ) {
     send_completed_summary(
         event_tx,
-        repaint,
+        notifier,
         BatchSummary {
             total,
             succeeded: Vec::new(),
@@ -736,7 +733,7 @@ fn run_spawned_conversion(
                 if let Some(ratio) = progress_tracker.observe_time(&progress.time) {
                     send_event(
                         ctx.event_tx,
-                        ctx.repaint,
+                        ctx.notifier,
                         ConversionEvent::Progress {
                             index: slot.index,
                             total: slot.total,
@@ -757,7 +754,7 @@ fn run_spawned_conversion(
                 {
                     send_event(
                         ctx.event_tx,
-                        ctx.repaint,
+                        ctx.notifier,
                         ConversionEvent::Progress {
                             index: slot.index,
                             total: slot.total,
@@ -918,9 +915,9 @@ fn calculate_progress(duration: Option<f64>, time: &str, last_progress: f32) -> 
     }
 }
 
-fn send_event(event_tx: &Sender<ConversionEvent>, repaint: &egui::Context, event: ConversionEvent) {
+fn send_event(event_tx: &Sender<ConversionEvent>, notifier: &UiNotifier, event: ConversionEvent) {
     if event_tx.send(event).is_ok() {
-        repaint.request_repaint();
+        notifier.notify();
     }
 }
 
@@ -1221,7 +1218,7 @@ mod tests {
                 format: OutputFormat::Png,
                 options: ConversionOptions::default(),
             },
-            egui::Context::default(),
+            UiNotifier::noop(),
         );
         handle.join().expect("join empty batch worker");
 
@@ -1262,7 +1259,7 @@ mod tests {
                     ..ConversionOptions::default()
                 },
             },
-            egui::Context::default(),
+            UiNotifier::noop(),
         );
         handle.join().expect("join worker");
 
@@ -1310,7 +1307,7 @@ mod tests {
                 options: ConversionOptions::default(),
             },
             event_tx,
-            egui::Context::default(),
+            UiNotifier::noop(),
             cancel_requested,
             stdin,
             active_watchdog,
@@ -1426,7 +1423,7 @@ mod tests {
                     metadata: metadata.clone(),
                     settings,
                 },
-                egui::Context::default(),
+                UiNotifier::noop(),
             );
             handle.join().expect("join video edit worker");
 
@@ -1466,7 +1463,7 @@ mod tests {
                 metadata,
                 settings,
             },
-            egui::Context::default(),
+            UiNotifier::noop(),
         );
         handle.join().expect("join video edit worker");
 
@@ -1507,7 +1504,7 @@ mod tests {
                 settings,
             },
             event_tx,
-            egui::Context::default(),
+            UiNotifier::noop(),
             cancel_requested,
             stdin,
             active_watchdog,
