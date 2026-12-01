@@ -298,7 +298,7 @@ readonly BUNDLE_LINK_LIBS=(
 # Logging & helper utilities
 # -----------------------------------------------------------------------------
 log() {
-  printf '[build-ffmpeg-libs] %s\n' "$*"
+  printf '[build-ffmpeg-libs] %s\n' "$*" >&2
 }
 
 die() {
@@ -543,9 +543,29 @@ setup_windows_msvc_env() {
   log "Verified nasm:          $(command -v nasm) ($(nasm -v))"
 
   # Detect active Visual Studio PlatformToolset for libvpx MSBuild generation.
-  # Visual Studio 2022 uses v143 (x86_64-win64-vs17). Override via FORMA_MSVC_TOOLSET if needed.
+  # libvpx --target=x86_64-win64-vs17 emits v143, which fails on VS 18 (v145) unless overridden.
+  if [[ -z "${FORMA_MSVC_TOOLSET:-}" ]]; then
+    case "${VisualStudioVersion:-}" in
+      18.*) FORMA_MSVC_TOOLSET="v145" ;;
+      17.*) FORMA_MSVC_TOOLSET="v143" ;;
+      16.*) FORMA_MSVC_TOOLSET="v142" ;;
+      *)
+        if [[ -n "${VSINSTALLDIR:-}" ]]; then
+          local vs_dir_posix toolset_dir
+          vs_dir_posix="$(cygpath -u "$VSINSTALLDIR")"
+          toolset_dir="$(find "${vs_dir_posix}/MSBuild/Microsoft/VC" -maxdepth 5 -type d -path '*/Platforms/x64/PlatformToolsets/v14*' 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [[ -n "$toolset_dir" ]]; then
+            FORMA_MSVC_TOOLSET="$(basename "$toolset_dir")"
+          fi
+        fi
+        ;;
+    esac
+  fi
   FORMA_MSVC_TOOLSET="${FORMA_MSVC_TOOLSET:-}"
   export FORMA_MSVC_TOOLSET
+  if [[ -n "$FORMA_MSVC_TOOLSET" ]]; then
+    log "Detected MSVC PlatformToolset: ${FORMA_MSVC_TOOLSET} (VS ${VisualStudioVersion:-unknown})"
+  fi
 
   # Create an MSVC-safe pkg-config wrapper for FFmpeg configure:
   #   - Always honors explicit Windows prefix= in .pc files (--dont-define-prefix)
@@ -1146,10 +1166,18 @@ build_vpx() {
         vpx.vcxproj
         "/p:Configuration=Release"
         "/p:Platform=x64"
+        "/p:WholeProgramOptimization=false"
         /m /nologo /v:minimal
       )
       if [[ -n "${FORMA_MSVC_TOOLSET:-}" ]]; then
         msbuild_args+=("/p:PlatformToolset=${FORMA_MSVC_TOOLSET}")
+      fi
+      if [[ -n "${WindowsSDKVersion:-}" ]]; then
+        local win_sdk_ver="${WindowsSDKVersion%\\}"
+        win_sdk_ver="${win_sdk_ver%/}"
+        if [[ -n "$win_sdk_ver" ]]; then
+          msbuild_args+=("/p:WindowsTargetPlatformVersion=${win_sdk_ver}")
+        fi
       fi
       MSYS2_ARG_CONV_EXCL='*' msbuild.exe "${msbuild_args[@]}"
     )
@@ -1240,7 +1268,7 @@ build_dav1d() {
 
   if [[ "$TARGET_KIND" == "windows-msvc" ]]; then
     meson_args+=(-Db_vscrt=md)
-    MSYS2_ARG_CONV_EXCL='*' meson setup "$(to_native_path "$bld")" "$(to_native_path "$src")" "${meson_args[@]}"
+    CC=cl MSYS2_ARG_CONV_EXCL='*' meson setup "$(to_native_path "$bld")" "$(to_native_path "$src")" "${meson_args[@]}"
     MSYS2_ARG_CONV_EXCL='*' ninja -C "$(to_native_path "$bld")" -j"$JOBS"
     MSYS2_ARG_CONV_EXCL='*' meson install -C "$(to_native_path "$bld")" --no-rebuild
 
