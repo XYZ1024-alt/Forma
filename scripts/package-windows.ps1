@@ -23,7 +23,10 @@ $RequiredEncoders = @(
     "libvpx-vp9",
     "libopus",
     "mpeg4",
-    "libmp3lame"
+    "libmp3lame",
+    "pcm_s16le",
+    "flac",
+    "libvorbis"
 )
 
 function Resolve-InputFile {

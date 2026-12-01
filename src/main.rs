@@ -16,7 +16,7 @@ fn main() -> Result<()> {
     let tray_icon = Icon::from_rgba(icon_data.rgba.clone(), icon_data.width, icon_data.height)
         .context("failed to create the tray icon")?;
 
-    let size = egui::vec2(380.0, 286.0);
+    let size = egui::vec2(420.0, 472.0);
     let native_options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_inner_size(size)
