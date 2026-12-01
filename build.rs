@@ -8,6 +8,7 @@ use std::{env, fs, path::PathBuf, process::exit};
 fn main() {
     println!("cargo:rerun-if-env-changed=FORMA_FFMPEG_PATH");
     println!("cargo:rerun-if-changed=Cargo.toml");
+    println!("cargo:rerun-if-changed=assets/forma.ico");
 
     let Some(configured) = env::var_os("FORMA_FFMPEG_PATH") else {
         emit_empty();
@@ -41,8 +42,8 @@ fn main() {
     write_version_resource();
 }
 
-/// Embeds Windows file-version metadata so Explorer's Properties dialog
-/// reports the same version as Cargo.toml.
+/// Embeds the Windows application icon, DPI/ComCtl manifest, and file-version
+/// metadata so Explorer displays the Forma icon and reports the Cargo.toml version.
 fn write_version_resource() {
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
@@ -54,7 +55,14 @@ fn write_version_resource() {
     let minor = segments.next().unwrap_or("0");
     let patch = segments.next().unwrap_or("0");
 
+    let manifest_dir = PathBuf::from(
+        env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR is set by cargo"),
+    );
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR is set by cargo"));
+    let icon_src = manifest_dir.join("assets").join("forma.ico");
+    let icon_dst = out_dir.join("forma.ico");
+    fs::copy(&icon_src, &icon_dst).expect("failed to copy assets/forma.ico into OUT_DIR");
+
     let manifest_path = out_dir.join("forma.manifest.xml");
     let manifest = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
@@ -80,6 +88,8 @@ fn write_version_resource() {
     let rc_path = out_dir.join("forma-version.rc");
     let rc = format!(
         r#"#include <winres.h>
+
+1 ICON "forma.ico"
 
 #define RT_MANIFEST 24
 1 RT_MANIFEST "forma.manifest.xml"
