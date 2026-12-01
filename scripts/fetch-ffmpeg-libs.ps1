@@ -40,6 +40,8 @@ param(
 
     [string]$Destination = "",
 
+    [string]$GitHubToken = "",
+
     [switch]$Force,
 
     [switch]$SkipChecksum
@@ -50,6 +52,7 @@ $ErrorActionPreference = "Stop"
 
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
+Add-Type -AssemblyName System.Net.Http
 
 function Get-FileSha256Hex {
     param(
@@ -124,19 +127,201 @@ function Invoke-DownloadFile {
         [string]$Uri,
 
         [Parameter(Mandatory = $true)]
-        [string]$OutFile
+        [string]$OutFile,
+
+        [hashtable]$Headers = @{},
+
+        [int]$MaxAttempts = 3
     )
 
-    Write-Host "Downloading: $Uri"
-    try {
-        Invoke-WebRequest -Uri $Uri -OutFile $OutFile -UseBasicParsing -ErrorAction Stop
-    }
-    catch {
-        throw "Failed to download '$Uri': $($_.Exception.Message)"
+    $lastError = $null
+    for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
+        Write-Host "Downloading: $Uri (attempt $attempt/$MaxAttempts)"
+        try {
+            if ($Headers.Count -gt 0) {
+                Invoke-WebRequest -Uri $Uri -Headers $Headers -OutFile $OutFile -UseBasicParsing -ErrorAction Stop
+            }
+            else {
+                Invoke-WebRequest -Uri $Uri -OutFile $OutFile -UseBasicParsing -ErrorAction Stop
+            }
+
+            if ((Test-Path -LiteralPath $OutFile -PathType Leaf) -and (Get-Item -LiteralPath $OutFile).Length -gt 0) {
+                return
+            }
+            $lastError = "Downloaded file is missing or empty: $OutFile"
+        }
+        catch {
+            $lastError = $_.Exception.Message
+        }
+
+        if (Test-Path -LiteralPath $OutFile -PathType Leaf) {
+            Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue
+        }
+        if ($attempt -lt $MaxAttempts) {
+            Start-Sleep -Seconds (2 * $attempt)
+        }
     }
 
-    if (-not (Test-Path -LiteralPath $OutFile -PathType Leaf) -or (Get-Item -LiteralPath $OutFile).Length -eq 0) {
-        throw "Downloaded file is missing or empty: $OutFile"
+    throw "Failed to download '$Uri': $lastError"
+}
+
+function Invoke-DownloadGitHubApiAsset {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$AssetApiUrl,
+
+        [Parameter(Mandatory = $true)]
+        [string]$Token,
+
+        [Parameter(Mandatory = $true)]
+        [string]$OutFile,
+
+        [int]$MaxAttempts = 3
+    )
+
+    $lastError = $null
+    for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
+        Write-Host "Downloading GitHub Release asset via API: $AssetApiUrl (attempt $attempt/$MaxAttempts)"
+        $handler = New-Object System.Net.Http.HttpClientHandler
+        $handler.AllowAutoRedirect = $false
+        $client = New-Object System.Net.Http.HttpClient($handler)
+        try {
+            $client.Timeout = [TimeSpan]::FromMinutes(5)
+            $req = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Get, $AssetApiUrl)
+            $req.Headers.Add("Authorization", "Bearer $Token")
+            $req.Headers.Add("Accept", "application/octet-stream")
+            $req.Headers.Add("User-Agent", "Forma-fetch-ffmpeg-libs")
+            $req.Headers.Add("X-GitHub-Api-Version", "2022-11-28")
+
+            $resp = $client.SendAsync($req, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+            try {
+                $statusCode = [int]$resp.StatusCode
+                if ($statusCode -in 301, 302, 303, 307, 308) {
+                    $redirectUri = $resp.Headers.Location
+                    if ($null -eq $redirectUri) {
+                        throw "GitHub API returned HTTP $statusCode without Location header."
+                    }
+                    $resolvedRedirect = if ($redirectUri.IsAbsoluteUri) {
+                        $redirectUri.AbsoluteUri
+                    } else {
+                        ([Uri]::new([Uri]$AssetApiUrl, $redirectUri)).AbsoluteUri
+                    }
+                    # Follow signed blob redirect WITHOUT forwarding the GitHub Authorization header.
+                    Invoke-DownloadFile -Uri $resolvedRedirect -OutFile $OutFile -MaxAttempts 1
+                    return
+                }
+                elseif ($resp.IsSuccessStatusCode) {
+                    $inStream = $resp.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
+                    try {
+                        $outStream = [System.IO.File]::Create($OutFile)
+                        try {
+                            $inStream.CopyTo($outStream)
+                        }
+                        finally {
+                            $outStream.Dispose()
+                        }
+                    }
+                    finally {
+                        $inStream.Dispose()
+                    }
+                    if ((Test-Path -LiteralPath $OutFile -PathType Leaf) -and (Get-Item -LiteralPath $OutFile).Length -gt 0) {
+                        return
+                    }
+                    $lastError = "Downloaded file is missing or empty: $OutFile"
+                }
+                else {
+                    $lastError = "GitHub API returned HTTP $statusCode ($($resp.ReasonPhrase))"
+                }
+            }
+            finally {
+                $resp.Dispose()
+            }
+        }
+        catch {
+            $lastError = $_.Exception.Message
+        }
+        finally {
+            $client.Dispose()
+            $handler.Dispose()
+        }
+
+        if (Test-Path -LiteralPath $OutFile -PathType Leaf) {
+            Remove-Item -LiteralPath $OutFile -Force -ErrorAction SilentlyContinue
+        }
+        if ($attempt -lt $MaxAttempts) {
+            Start-Sleep -Seconds (2 * $attempt)
+        }
+    }
+
+    throw "Failed to download GitHub Release asset '$AssetApiUrl': $lastError"
+}
+
+function Invoke-DownloadReleaseAsset {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$AssetName,
+
+        [Parameter(Mandatory = $true)]
+        [string]$OutFile,
+
+        [Parameter(Mandatory = $true)]
+        [string]$Repository,
+
+        [Parameter(Mandatory = $true)]
+        [string]$Tag,
+
+        [string]$ReleaseBaseUrl = "",
+
+        [string]$Token = "",
+
+        [hashtable]$ReleaseCache = @{}
+    )
+
+    if (-not [string]::IsNullOrWhiteSpace($ReleaseBaseUrl)) {
+        Invoke-DownloadFile -Uri "$($ReleaseBaseUrl.TrimEnd('/'))/$AssetName" -OutFile $OutFile
+        return
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($Token)) {
+        if (-not $ReleaseCache.ContainsKey("release")) {
+            $metaUri = "https://api.github.com/repos/$Repository/releases/tags/$Tag"
+            $metaHeaders = @{
+                "Authorization"        = "Bearer $Token"
+                "Accept"               = "application/vnd.github+json"
+                "User-Agent"           = "Forma-fetch-ffmpeg-libs"
+                "X-GitHub-Api-Version" = "2022-11-28"
+            }
+            Write-Host "Querying GitHub Release metadata: $metaUri"
+            $ReleaseCache["release"] = Invoke-RestMethod -Uri $metaUri -Headers $metaHeaders -UseBasicParsing -ErrorAction Stop
+        }
+
+        $asset = @($ReleaseCache["release"].assets) | Where-Object { $_.name -eq $AssetName } | Select-Object -First 1
+        if ($null -eq $asset) {
+            throw "Release '$Tag' in '$Repository' does not contain asset '$AssetName'."
+        }
+
+        Invoke-DownloadGitHubApiAsset -AssetApiUrl $asset.url -Token $Token -OutFile $OutFile
+        return
+    }
+
+    $publicUri = "https://github.com/$Repository/releases/download/$Tag/$AssetName"
+    try {
+        Invoke-DownloadFile -Uri $publicUri -OutFile $OutFile -MaxAttempts 2
+        return
+    }
+    catch {
+        $publicErr = $_.Exception.Message
+        $ghCmd = Get-Command gh -ErrorAction SilentlyContinue
+        if ($null -eq $ghCmd) {
+            throw "$publicErr (If '$Repository' is private, pass -GitHubToken, set GH_TOKEN/GITHUB_TOKEN, or authenticate with the GitHub CLI 'gh'.)"
+        }
+
+        Write-Host "Direct download failed ($publicErr); falling back to authenticated 'gh release download'..."
+        $outDir = [System.IO.Path]::GetDirectoryName($OutFile)
+        & $ghCmd.Source release download $Tag --repo $Repository --pattern $AssetName --dir $outDir --clobber
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $OutFile -PathType Leaf) -or (Get-Item -LiteralPath $OutFile).Length -eq 0) {
+            throw "Both direct download ($publicErr) and 'gh release download' failed for asset '$AssetName' from '$Repository' tag '$Tag'."
+        }
     }
 }
 
@@ -320,11 +505,16 @@ if (-not [string]::IsNullOrEmpty($DestinationParent)) {
 
 $ArchiveName = "Forma-ffmpeg-libs-$Target-$Version.zip"
 $EffectiveTag = if ([string]::IsNullOrWhiteSpace($Tag)) { "ffmpeg-libs-$Version" } else { $Tag }
-$BaseUrl = if (-not [string]::IsNullOrWhiteSpace($ReleaseBaseUrl)) {
-    $ReleaseBaseUrl.TrimEnd("/")
+$EffectiveToken = if (-not [string]::IsNullOrWhiteSpace($GitHubToken)) {
+    $GitHubToken
+} elseif (-not [string]::IsNullOrWhiteSpace($env:GH_TOKEN)) {
+    $env:GH_TOKEN
+} elseif (-not [string]::IsNullOrWhiteSpace($env:GITHUB_TOKEN)) {
+    $env:GITHUB_TOKEN
 } else {
-    "https://github.com/$Repository/releases/download/$EffectiveTag"
+    ""
 }
+$ReleaseCache = @{}
 
 $WorkTempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("forma-ffmpeg-fetch-$PID-" + [System.Guid]::NewGuid().ToString("N"))
 $null = New-Item -ItemType Directory -Path $WorkTempDir -Force
@@ -344,8 +534,9 @@ try {
     }
     else {
         $resolvedArchivePath = Join-Path $WorkTempDir $ArchiveName
-        $downloadUrl = "$BaseUrl/$ArchiveName"
-        Invoke-DownloadFile -Uri $downloadUrl -OutFile $resolvedArchivePath
+        Invoke-DownloadReleaseAsset -AssetName $ArchiveName -OutFile $resolvedArchivePath `
+            -Repository $Repository -Tag $EffectiveTag -ReleaseBaseUrl $ReleaseBaseUrl `
+            -Token $EffectiveToken -ReleaseCache $ReleaseCache
     }
 
     # 2. Verify SHA-256 (mandatory unless -SkipChecksum is explicitly passed)
@@ -368,8 +559,9 @@ try {
         }
         else {
             $downloadedChecksumPath = Join-Path $WorkTempDir "$ArchiveName.sha256"
-            $checksumUrl = "$BaseUrl/$ArchiveName.sha256"
-            Invoke-DownloadFile -Uri $checksumUrl -OutFile $downloadedChecksumPath
+            Invoke-DownloadReleaseAsset -AssetName "$ArchiveName.sha256" -OutFile $downloadedChecksumPath `
+                -Repository $Repository -Tag $EffectiveTag -ReleaseBaseUrl $ReleaseBaseUrl `
+                -Token $EffectiveToken -ReleaseCache $ReleaseCache
             $checksumText = Get-Content -LiteralPath $downloadedChecksumPath -Raw
             $expectedHash = Parse-Sha256Text -Text $checksumText -ExpectedFileName $effectiveArchiveName
         }
