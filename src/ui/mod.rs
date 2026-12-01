@@ -6,7 +6,6 @@ mod theme;
 mod widgets;
 
 use std::{
-    borrow::Cow,
     cell::Cell,
     collections::HashSet,
     path::PathBuf,
@@ -62,11 +61,16 @@ use self::{
     },
 };
 
-pub const EMBEDDED_FONT_FAMILY: &str = "Noto Sans CJK SC";
+pub const UI_FONT_FAMILY: &str = ".SystemUIFont";
+#[cfg(windows)]
+pub const MONOSPACE_FONT_FAMILY: &str = "Consolas";
+#[cfg(target_os = "macos")]
+pub const MONOSPACE_FONT_FAMILY: &str = "Menlo";
+#[cfg(not(any(windows, target_os = "macos")))]
+pub const MONOSPACE_FONT_FAMILY: &str = "monospace";
 pub const POPUP_WIDTH: f32 = 580.0;
 pub const POPUP_HEIGHT: f32 = 552.0;
 
-const EMBEDDED_FONT_BYTES: &[u8] = include_bytes!("../../assets/fonts/NotoSansCJKsc-Regular.otf");
 const APP_ICON_PNG: &[u8] = include_bytes!("../../assets/forma.png");
 const THUMBNAIL_DEBOUNCE: Duration = Duration::from_millis(150);
 const MAX_TIMECODE_INPUT_CHARS: usize = 12;
@@ -270,13 +274,6 @@ pub fn run() -> Result<()> {
     });
 
     Application::new().run(move |cx: &mut App| {
-        if let Err(error) = cx
-            .text_system()
-            .add_fonts(vec![Cow::Borrowed(EMBEDDED_FONT_BYTES)])
-        {
-            eprintln!("failed to load embedded Noto Sans CJK SC font: {error:#}");
-        }
-
         let window_options = platform::popup_window_options(
             POPUP_WIDTH,
             POPUP_HEIGHT,
@@ -2184,7 +2181,7 @@ impl Render for TitlebarTooltip {
             .border_color(self.border)
             .text_size(px(11.0))
             .text_color(self.fg)
-            .font_family(EMBEDDED_FONT_FAMILY)
+            .font_family(UI_FONT_FAMILY)
             .shadow_sm()
             .child(self.text)
     }
@@ -2230,7 +2227,7 @@ impl Render for FormaApp {
             .flex_col()
             .bg(theme.window_bg)
             .text_color(theme.text)
-            .font_family(EMBEDDED_FONT_FAMILY)
+            .font_family(UI_FONT_FAMILY)
             .rounded(px(8.0))
             .border_1()
             .border_color(theme.border)
@@ -2751,5 +2748,16 @@ mod tests {
         assert_eq!(mta_sta_hr, RPC_E_CHANGED_MODE);
         assert_ne!(sta_id, mta_id);
         assert_eq!(sta_worker_hr, S_OK);
+    }
+
+    #[test]
+    fn ui_and_monospace_font_constants_match_platform() {
+        assert_eq!(UI_FONT_FAMILY, ".SystemUIFont");
+        #[cfg(windows)]
+        assert_eq!(MONOSPACE_FONT_FAMILY, "Consolas");
+        #[cfg(target_os = "macos")]
+        assert_eq!(MONOSPACE_FONT_FAMILY, "Menlo");
+        #[cfg(not(any(windows, target_os = "macos")))]
+        assert_eq!(MONOSPACE_FONT_FAMILY, "monospace");
     }
 }

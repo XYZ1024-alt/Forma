@@ -15,7 +15,8 @@ use crate::{
 };
 
 use super::{
-    AppError, AppState, ConvertFormatGroup, FormaApp, JobKind, SelectionError,
+    AppError, AppState, ConvertFormatGroup, FormaApp, JobKind, MONOSPACE_FONT_FAMILY,
+    SelectionError,
     i18n::{
         Language, SizeDeltaTrend, Strings, format_batch_progress, format_completed_count,
         format_failed_count, format_file_count, format_file_size, format_size_delta,
@@ -25,8 +26,6 @@ use super::{
     theme::Theme,
     widgets::{self, PillSize, QualitySliderProps},
 };
-
-const MONOSPACE_FONT_FAMILY: &str = "Consolas";
 
 pub(super) fn render_convert_tab(
     app: &mut FormaApp,

@@ -14,6 +14,7 @@ use crate::{
 };
 
 use super::{
+    MONOSPACE_FONT_FAMILY,
     icons::{IconKind, icon},
     theme::Theme,
 };
@@ -33,8 +34,6 @@ const QUALITY_SLIDER_HEIGHT_PX: f32 = 22.0;
 const QUALITY_TRACK_HEIGHT_PX: f32 = 5.0;
 const QUALITY_THUMB_RADIUS_PX: f32 = 5.5;
 const QUALITY_LANDMARK_PERCENTS: [u8; 3] = [50, 75, 90];
-
-const MONOSPACE_FONT_FAMILY: &str = "Consolas";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PillSize {

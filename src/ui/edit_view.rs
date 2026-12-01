@@ -14,7 +14,7 @@ use crate::{
 };
 
 use super::{
-    ActiveSliderDrag, FormaApp, TimeField,
+    ActiveSliderDrag, FormaApp, MONOSPACE_FONT_FAMILY, TimeField, UI_FONT_FAMILY,
     i18n::{
         Strings, format_file_size, quality_preset_label, quality_preset_tooltip, truncate_filename,
     },
@@ -22,8 +22,6 @@ use super::{
     theme::Theme,
     widgets::{self, PillSize, ThumbnailCardProps, TimelineProps, VolumeSliderProps},
 };
-
-const MONOSPACE_FONT_FAMILY: &str = "Consolas";
 
 struct TextTooltip {
     text: SharedString,
@@ -41,7 +39,7 @@ impl Render for TextTooltip {
             .bg(self.bg)
             .border_1()
             .border_color(self.border)
-            .font_family(super::EMBEDDED_FONT_FAMILY)
+            .font_family(UI_FONT_FAMILY)
             .text_size(px(11.0))
             .text_color(self.fg)
             .whitespace_nowrap()

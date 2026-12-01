@@ -100,11 +100,6 @@ $ResolvedFfmpegPath = Resolve-InputFile -Path $FfmpegPath -Description "FFmpeg e
 $ResolvedFfmpegNoticePath = Resolve-InputFile `
     -Path $FfmpegNoticePath `
     -Description "FFmpeg license/notice"
-$NotoLicensePath = Join-Path $RepositoryRoot "licenses\Noto-OFL.txt"
-
-if (-not (Test-Path -LiteralPath $NotoLicensePath -PathType Leaf)) {
-    throw "Bundled Noto license does not exist: $NotoLicensePath"
-}
 
 $installedTargets = @(& rustup target list --installed 2>&1)
 Assert-CommandSucceeded -ExitCode $LASTEXITCODE -Description "Rust target query"
@@ -143,14 +138,12 @@ if (Test-Path -LiteralPath $PackageDirectory) {
 
 $null = New-Item -ItemType Directory -Path $PackageLicenseDirectory -Force
 Copy-Item -LiteralPath $BuiltExecutable -Destination (Join-Path $PackageDirectory "Forma.exe")
-Copy-Item -LiteralPath $NotoLicensePath -Destination (Join-Path $PackageLicenseDirectory "Noto-OFL.txt")
 Copy-Item `
     -LiteralPath $ResolvedFfmpegNoticePath `
     -Destination (Join-Path $PackageLicenseDirectory "FFmpeg-LICENSE.txt")
 
 $ExpectedFiles = @(
     (Join-Path $PackageDirectory "Forma.exe"),
-    (Join-Path $PackageLicenseDirectory "Noto-OFL.txt"),
     (Join-Path $PackageLicenseDirectory "FFmpeg-LICENSE.txt")
 )
 

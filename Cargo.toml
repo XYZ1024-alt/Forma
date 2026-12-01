@@ -12,13 +12,16 @@ path = "src/main.rs"
 anyhow = "=1.0.104"
 async-channel = "=2.5.0"
 ffmpeg-sidecar = { version = "=2.5.2", default-features = false }
-gpui = { version = "=0.2.2", default-features = false, features = ["font-kit"] }
+gpui = { version = "=0.2.2", default-features = false }
 image = { version = "=0.25.10", default-features = false, features = ["png"] }
 open = { version = "=5.4.1", features = ["shellexecute-on-windows"] }
 raw-window-handle = "=0.6.2"
 rfd = { version = "=0.17.2", default-features = false }
 smallvec = "=1.15.2"
 tray-icon = { version = "=0.24.2", default-features = false }
+
+[target.'cfg(not(windows))'.dependencies]
+gpui = { version = "=0.2.2", default-features = false, features = ["font-kit"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "=0.61", features = [
