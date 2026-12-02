@@ -648,8 +648,8 @@ fi
 is_html_file() {
   local file="$1"
   local snippet
-  snippet="$(head -c 512 "$file" 2>/dev/null | tr '\0' ' ')"
-  LC_ALL=C grep -Eaiq '<!doctype html|<html\b' <<<"$snippet"
+  snippet="$(head -c 512 "$file" 2>/dev/null | LC_ALL=C tr '\0' ' ')"
+  LC_ALL=C grep -Eaiq '<!doctype html|<html([[:space:]>]|$)' <<<"$snippet"
 }
 
 download_archive() {
@@ -1179,7 +1179,7 @@ build_x264() {
         --disable-gpac \
         --disable-lsmash \
         --bit-depth=8 \
-        "${x264_extra[@]}"
+        ${x264_extra[@]+"${x264_extra[@]}"}
       make -j"$JOBS"
       make install-lib-static
     )
@@ -1296,7 +1296,7 @@ EOF
         --enable-vp9-encoder \
         --enable-vp9-highbitdepth \
         --enable-pic \
-        "${vpx_extra[@]}"
+        ${vpx_extra[@]+"${vpx_extra[@]}"}
       make -j"$JOBS"
       make install
     )
