@@ -4,9 +4,11 @@
     static library dev bundle (`include/`, `lib/`, `licenses/`, `manifest.json`).
 
 .DESCRIPTION
-    Supports either:
-      1. Downloading a release bundle + `.sha256` from GitHub Releases (or `-ReleaseBaseUrl`), OR
-      2. Using a local/CI-downloaded archive via `-ArchivePath`.
+    Supports:
+      1. Pulling OCI artifacts directly from GitHub Packages (GHCR, default):
+         `ghcr.io/<owner>/<repo>-ffmpeg-libs:<version>-<target>` (pure HTTPS, no Docker/ORAS required)
+      2. Downloading from GitHub Releases (`-Source release`) or `-ReleaseBaseUrl`
+      3. Using a local/CI-downloaded archive via `-ArchivePath`
 
     SHA-256 verification is mandatory unless `-SkipChecksum` is explicitly specified.
     Extracts safely via a temporary staging directory with Zip Slip protection and
@@ -20,7 +22,7 @@
     ./scripts/fetch-ffmpeg-libs.ps1 -ArchivePath .\Forma-ffmpeg-libs-x86_64-pc-windows-msvc-7.1.5.zip
 
 .EXAMPLE
-    ./scripts/fetch-ffmpeg-libs.ps1 -Version 7.1.5 -Tag ffmpeg-libs-7.1.5 -Repository XYZ1024-alt/Forma
+    ./scripts/fetch-ffmpeg-libs.ps1 -Source release -Version 7.1.5 -Tag ffmpeg-libs-7.1.5
 #>
 [CmdletBinding()]
 param(
@@ -29,6 +31,15 @@ param(
     [string]$Target = "x86_64-pc-windows-msvc",
 
     [string]$Repository = "XYZ1024-alt/Forma",
+
+    [ValidateSet("ghcr", "release")]
+    [string]$Source = "ghcr",
+
+    [string]$OciRegistry = "ghcr.io",
+
+    [string]$OciRepo = "",
+
+    [string]$OciTag = "",
 
     [string]$Tag = "",
 
@@ -165,33 +176,32 @@ function Invoke-DownloadFile {
     throw "Failed to download '$Uri': $lastError"
 }
 
-function Invoke-DownloadGitHubApiAsset {
+function Invoke-DownloadWithAuthRedirect {
     param(
         [Parameter(Mandatory = $true)]
-        [string]$AssetApiUrl,
-
-        [Parameter(Mandatory = $true)]
-        [string]$Token,
+        [string]$Uri,
 
         [Parameter(Mandatory = $true)]
         [string]$OutFile,
+
+        [Parameter(Mandatory = $true)]
+        [hashtable]$Headers,
 
         [int]$MaxAttempts = 3
     )
 
     $lastError = $null
     for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
-        Write-Host "Downloading GitHub Release asset via API: $AssetApiUrl (attempt $attempt/$MaxAttempts)"
+        Write-Host "Downloading authenticated blob: $Uri (attempt $attempt/$MaxAttempts)"
         $handler = New-Object System.Net.Http.HttpClientHandler
         $handler.AllowAutoRedirect = $false
         $client = New-Object System.Net.Http.HttpClient($handler)
         try {
             $client.Timeout = [TimeSpan]::FromMinutes(5)
-            $req = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Get, $AssetApiUrl)
-            $req.Headers.Add("Authorization", "Bearer $Token")
-            $req.Headers.Add("Accept", "application/octet-stream")
-            $req.Headers.Add("User-Agent", "Forma-fetch-ffmpeg-libs")
-            $req.Headers.Add("X-GitHub-Api-Version", "2022-11-28")
+            $req = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Get, $Uri)
+            foreach ($key in $Headers.Keys) {
+                $req.Headers.TryAddWithoutValidation($key, [string]$Headers[$key]) | Out-Null
+            }
 
             $resp = $client.SendAsync($req, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
             try {
@@ -199,14 +209,14 @@ function Invoke-DownloadGitHubApiAsset {
                 if ($statusCode -in 301, 302, 303, 307, 308) {
                     $redirectUri = $resp.Headers.Location
                     if ($null -eq $redirectUri) {
-                        throw "GitHub API returned HTTP $statusCode without Location header."
+                        throw "Server returned HTTP $statusCode without Location header."
                     }
                     $resolvedRedirect = if ($redirectUri.IsAbsoluteUri) {
                         $redirectUri.AbsoluteUri
                     } else {
-                        ([Uri]::new([Uri]$AssetApiUrl, $redirectUri)).AbsoluteUri
+                        ([Uri]::new([Uri]$Uri, $redirectUri)).AbsoluteUri
                     }
-                    # Follow signed blob redirect WITHOUT forwarding the GitHub Authorization header.
+                    # Follow signed blob redirect WITHOUT forwarding the registry/GitHub Authorization header.
                     Invoke-DownloadFile -Uri $resolvedRedirect -OutFile $OutFile -MaxAttempts 1
                     return
                 }
@@ -230,7 +240,7 @@ function Invoke-DownloadGitHubApiAsset {
                     $lastError = "Downloaded file is missing or empty: $OutFile"
                 }
                 else {
-                    $lastError = "GitHub API returned HTTP $statusCode ($($resp.ReasonPhrase))"
+                    $lastError = "Server returned HTTP $statusCode ($($resp.ReasonPhrase))"
                 }
             }
             finally {
@@ -253,7 +263,141 @@ function Invoke-DownloadGitHubApiAsset {
         }
     }
 
-    throw "Failed to download GitHub Release asset '$AssetApiUrl': $lastError"
+    throw "Failed to download '$Uri': $lastError"
+}
+
+function Get-OciBearerToken {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Registry,
+
+        [Parameter(Mandatory = $true)]
+        [string]$OciRepoName,
+
+        [string]$GitHubToken = ""
+    )
+
+    $tokenUri = "https://$Registry/token?service=$Registry&scope=repository:${OciRepoName}:pull"
+
+    if (-not [string]::IsNullOrWhiteSpace($GitHubToken)) {
+        try {
+            $basic = [Convert]::ToBase64String([System.Text.Encoding]::ASCII.GetBytes("token:$GitHubToken"))
+            $headers = @{
+                "Authorization" = "Basic $basic"
+                "User-Agent"    = "Forma-fetch-ffmpeg-libs"
+            }
+            $resp = Invoke-RestMethod -Uri $tokenUri -Headers $headers -UseBasicParsing -ErrorAction Stop
+            if ($null -ne $resp -and -not [string]::IsNullOrWhiteSpace($resp.token)) {
+                return [string]$resp.token
+            }
+        }
+        catch {
+            Write-Host "Authenticated GHCR token exchange failed ($($_.Exception.Message)); retrying anonymous pull..."
+        }
+    }
+
+    try {
+        $resp = Invoke-RestMethod -Uri $tokenUri -Headers @{ "User-Agent" = "Forma-fetch-ffmpeg-libs" } -UseBasicParsing -ErrorAction Stop
+        if ($null -ne $resp -and -not [string]::IsNullOrWhiteSpace($resp.token)) {
+            return [string]$resp.token
+        }
+    }
+    catch {
+        throw "Failed to obtain GHCR pull token for '${Registry}/${OciRepoName}': $($_.Exception.Message). Ensure the package exists and is Public (or provide GITHUB_TOKEN/GH_TOKEN with read:packages)."
+    }
+
+    throw "GHCR token endpoint returned an empty token for '${Registry}/${OciRepoName}'."
+}
+
+function Invoke-DownloadFromGhcr {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Registry,
+
+        [Parameter(Mandatory = $true)]
+        [string]$OciRepoName,
+
+        [Parameter(Mandatory = $true)]
+        [string]$OciTagName,
+
+        [Parameter(Mandatory = $true)]
+        [string]$ArchiveName,
+
+        [Parameter(Mandatory = $true)]
+        [string]$OutArchiveFile,
+
+        [Parameter(Mandatory = $true)]
+        [string]$OutChecksumFile,
+
+        [string]$GitHubToken = ""
+    )
+
+    Write-Host "Fetching OCI manifest: ${Registry}/${OciRepoName}:${OciTagName}"
+    $bearer = Get-OciBearerToken -Registry $Registry -OciRepoName $OciRepoName -GitHubToken $GitHubToken
+
+    $manifestUri = "https://$Registry/v2/$OciRepoName/manifests/$OciTagName"
+    $manifestHeaders = @{
+        "Authorization" = "Bearer $bearer"
+        "Accept"        = "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"
+        "User-Agent"    = "Forma-fetch-ffmpeg-libs"
+    }
+    $manifest = Invoke-RestMethod -Uri $manifestUri -Headers $manifestHeaders -UseBasicParsing -ErrorAction Stop
+    $layers = @($manifest.layers)
+    if ($layers.Count -eq 0) {
+        throw "OCI manifest '${Registry}/${OciRepoName}:${OciTagName}' contains no layers."
+    }
+
+    $archiveLayer = $null
+    $checksumLayer = $null
+    foreach ($layer in $layers) {
+        $title = ""
+        if ($null -ne $layer.annotations -and ($layer.annotations.PSObject.Properties.Name -contains "org.opencontainers.image.title")) {
+            $title = [string]$layer.annotations.'org.opencontainers.image.title'
+        }
+        if ($title -ieq $ArchiveName) {
+            $archiveLayer = $layer
+        }
+        elseif ($title -ieq "$ArchiveName.sha256") {
+            $checksumLayer = $layer
+        }
+        elseif ($null -eq $archiveLayer -and -not $title.EndsWith(".sha256", [System.StringComparison]::OrdinalIgnoreCase)) {
+            $archiveLayer = $layer
+        }
+    }
+
+    if ($null -eq $archiveLayer -or [string]::IsNullOrWhiteSpace($archiveLayer.digest)) {
+        throw "OCI manifest '${Registry}/${OciRepoName}:${OciTagName}' does not contain archive layer '$ArchiveName'."
+    }
+
+    $archiveDigest = [string]$archiveLayer.digest
+    $blobHeaders = @{
+        "Authorization" = "Bearer $bearer"
+        "User-Agent"    = "Forma-fetch-ffmpeg-libs"
+    }
+
+    $archiveBlobUri = "https://$Registry/v2/$OciRepoName/blobs/$archiveDigest"
+    Invoke-DownloadWithAuthRedirect -Uri $archiveBlobUri -OutFile $OutArchiveFile -Headers $blobHeaders
+
+    $sidecarHash = ""
+    if ($null -ne $checksumLayer -and -not [string]::IsNullOrWhiteSpace($checksumLayer.digest)) {
+        $shaBlobUri = "https://$Registry/v2/$OciRepoName/blobs/$($checksumLayer.digest)"
+        Invoke-DownloadWithAuthRedirect -Uri $shaBlobUri -OutFile $OutChecksumFile -Headers $blobHeaders
+        $sidecarHash = Parse-Sha256Text -Text (Get-Content -LiteralPath $OutChecksumFile -Raw) -ExpectedFileName $ArchiveName
+    }
+
+    $manifestHash = ""
+    if ($archiveDigest -match '^sha256:([0-9a-fA-F]{64})$') {
+        $manifestHash = $Matches[1].ToLowerInvariant()
+    }
+
+    if (-not [string]::IsNullOrEmpty($manifestHash) -and -not [string]::IsNullOrEmpty($sidecarHash) -and $manifestHash -ne $sidecarHash) {
+        throw "OCI manifest digest ($manifestHash) disagrees with bundled .sha256 sidecar ($sidecarHash)."
+    }
+
+    if (-not [string]::IsNullOrEmpty($sidecarHash)) {
+        return $sidecarHash
+    }
+    return $manifestHash
 }
 
 function Invoke-DownloadReleaseAsset {
@@ -300,7 +444,13 @@ function Invoke-DownloadReleaseAsset {
             throw "Release '$Tag' in '$Repository' does not contain asset '$AssetName'."
         }
 
-        Invoke-DownloadGitHubApiAsset -AssetApiUrl $asset.url -Token $Token -OutFile $OutFile
+        $apiHeaders = @{
+            "Authorization"        = "Bearer $Token"
+            "Accept"               = "application/octet-stream"
+            "User-Agent"           = "Forma-fetch-ffmpeg-libs"
+            "X-GitHub-Api-Version" = "2022-11-28"
+        }
+        Invoke-DownloadWithAuthRedirect -Uri $asset.url -OutFile $OutFile -Headers $apiHeaders
         return
     }
 
@@ -343,7 +493,7 @@ function Expand-ZipSafely {
     $archive = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
     try {
         foreach ($entry in $archive.Entries) {
-            $normalizedRelative = $entry.FullName.Replace("/", [System.IO.Path]::DirectorySeparatorChar)
+            $normalizedRelative = $entry.FullName.Replace("/", [System.IO.Path]::DirectorySeparatorChar).Replace("\", [System.IO.Path]::DirectorySeparatorChar)
             if ([System.IO.Path]::IsPathRooted($normalizedRelative)) {
                 throw "Refusing to extract rooted zip entry: '$($entry.FullName)'"
             }
@@ -443,12 +593,12 @@ function Assert-ValidBundle {
     }
 
     $requiredHeaders = @(
-        "libavfilter\avfilter.h",
-        "libavformat\avformat.h",
-        "libavcodec\avcodec.h",
-        "libswscale\swscale.h",
-        "libswresample\swresample.h",
-        "libavutil\avutil.h"
+        "libavfilter/avfilter.h",
+        "libavformat/avformat.h",
+        "libavcodec/avcodec.h",
+        "libswscale/swscale.h",
+        "libswresample/swresample.h",
+        "libavutil/avutil.h"
     )
     foreach ($relHeader in $requiredHeaders) {
         $headerPath = Join-Path $includeDir $relHeader
@@ -505,6 +655,16 @@ if (-not [string]::IsNullOrEmpty($DestinationParent)) {
 
 $ArchiveName = "Forma-ffmpeg-libs-$Target-$Version.zip"
 $EffectiveTag = if ([string]::IsNullOrWhiteSpace($Tag)) { "ffmpeg-libs-$Version" } else { $Tag }
+$EffectiveOciRepo = if ([string]::IsNullOrWhiteSpace($OciRepo)) {
+    "$($Repository.ToLowerInvariant())-ffmpeg-libs"
+} else {
+    $OciRepo.ToLowerInvariant()
+}
+$EffectiveOciTag = if ([string]::IsNullOrWhiteSpace($OciTag)) {
+    "$Version-$Target"
+} else {
+    $OciTag
+}
 $EffectiveToken = if (-not [string]::IsNullOrWhiteSpace($GitHubToken)) {
     $GitHubToken
 } elseif (-not [string]::IsNullOrWhiteSpace($env:GH_TOKEN)) {
@@ -520,9 +680,10 @@ $WorkTempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("forma-ffmpeg-fetch-
 $null = New-Item -ItemType Directory -Path $WorkTempDir -Force
 
 try {
-    # 1. Resolve archive source (local -ArchivePath or remote download)
+    # 1. Resolve archive source (local -ArchivePath, -ReleaseBaseUrl, GHCR OCI, or GitHub Release)
     $resolvedArchivePath = ""
     $effectiveArchiveName = $ArchiveName
+    $discoveredExpectedHash = ""
 
     if (-not [string]::IsNullOrWhiteSpace($ArchivePath)) {
         if (-not (Test-Path -LiteralPath $ArchivePath -PathType Leaf)) {
@@ -532,11 +693,23 @@ try {
         $effectiveArchiveName = [System.IO.Path]::GetFileName($resolvedArchivePath)
         Write-Host "Using local archive: $resolvedArchivePath"
     }
-    else {
+    elseif (-not [string]::IsNullOrWhiteSpace($ReleaseBaseUrl) -or $Source -eq "release") {
         $resolvedArchivePath = Join-Path $WorkTempDir $ArchiveName
         Invoke-DownloadReleaseAsset -AssetName $ArchiveName -OutFile $resolvedArchivePath `
             -Repository $Repository -Tag $EffectiveTag -ReleaseBaseUrl $ReleaseBaseUrl `
             -Token $EffectiveToken -ReleaseCache $ReleaseCache
+    }
+    else {
+        $resolvedArchivePath = Join-Path $WorkTempDir $ArchiveName
+        $downloadedChecksumPath = Join-Path $WorkTempDir "$ArchiveName.sha256"
+        $discoveredExpectedHash = Invoke-DownloadFromGhcr `
+            -Registry $OciRegistry `
+            -OciRepoName $EffectiveOciRepo `
+            -OciTagName $EffectiveOciTag `
+            -ArchiveName $ArchiveName `
+            -OutArchiveFile $resolvedArchivePath `
+            -OutChecksumFile $downloadedChecksumPath `
+            -GitHubToken $EffectiveToken
     }
 
     # 2. Verify SHA-256 (mandatory unless -SkipChecksum is explicitly passed)
@@ -548,6 +721,9 @@ try {
         $expectedHash = ""
         if (-not [string]::IsNullOrWhiteSpace($Sha256)) {
             $expectedHash = Parse-Sha256Text -Text $Sha256 -ExpectedFileName $effectiveArchiveName
+        }
+        elseif (-not [string]::IsNullOrWhiteSpace($discoveredExpectedHash)) {
+            $expectedHash = $discoveredExpectedHash
         }
         elseif (-not [string]::IsNullOrWhiteSpace($ArchivePath)) {
             $sidecarChecksumPath = "$resolvedArchivePath.sha256"

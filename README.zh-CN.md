@@ -102,7 +102,7 @@
 
 ### 1. 拉取预编译裁剪版 FFmpeg 静态库包
 
-Forma 编译时需要链接固定版本的裁剪版 FFmpeg 7.1.5 LTS 静态库包（含 `include/`、`lib/`、`licenses/` 与 `manifest.json`）：
+Forma 编译时需要链接固定版本的裁剪版 FFmpeg 7.1.5 LTS 静态库包（含 `include/`、`lib/`、`licenses/` 与 `manifest.json`），托管于 GitHub Packages（`ghcr.io/xyz1024-alt/forma-ffmpeg-libs`）：
 
 ```powershell
 # Windows (PowerShell)
@@ -143,8 +143,8 @@ cargo test --bin forma
 
 ### GitHub Actions 一键跨平台构建与发版
 
-- **预构建 FFmpeg 静态库（`.github/workflows/ffmpeg-libs.yml`）**：在 Actions 页面手动触发并勾选 `publish_release`，即可为 Windows x64、macOS Apple Silicon 和 Linux x64 构建并发布/更新预构建静态库至 `ffmpeg-libs-7.1.5` Release。
-- **一键三端发版（`.github/workflows/release.yml`）**：在 Actions 页面一键触发，自动并行完成 Windows（`.zip`）、macOS（`.dmg`）、Linux（`.tar.gz`）的测试与打包，并将三端产物和 `.sha256` 校验文件统一发布到同一个 `v<版本号>` GitHub Release。若某平台尚未上传预构建 FFmpeg 静态库，CI 会自动回退从源码编译，确保一键发版开箱即用。
+- **预构建 FFmpeg 静态库（`.github/workflows/ffmpeg-libs.yml`）**：在 Actions 页面手动触发即可为 Windows x64、macOS Apple Silicon 和 Linux x64 构建并发布静态库到 GitHub Packages（`ghcr.io/xyz1024-alt/forma-ffmpeg-libs:<版本>-<目标三元组>`），不占用 Releases 页面。
+- **一键三端发版（`.github/workflows/release.yml`）**：在 Actions 页面一键触发，自动并行完成 Windows（`.zip`）、macOS（`.dmg`）、Linux（`.tar.gz`）的测试与打包，并将三端产物和 `.sha256` 校验文件统一发布到同一个 `v<版本号>` GitHub Release。预构建 FFmpeg 静态库会自动从 GHCR 复用；若某平台尚未发布对应包，CI 会自动回退从源码编译。
 
 ## 架构概览
 

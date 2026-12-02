@@ -7,9 +7,10 @@
 # `manifest.json`) into `.cache/ffmpeg-libs/<target>`.
 #
 # Supports:
-#   1. Downloading from GitHub Releases (public, GITHUB_TOKEN/GH_TOKEN API, or
-#      `gh release download` fallback), or via `--release-base-url`, OR
-#   2. Installing from a local archive via `--archive <path>`.
+#   1. Pulling OCI artifacts directly from GitHub Packages (GHCR, default):
+#      `ghcr.io/<owner>/<repo>-ffmpeg-libs:<version>-<target>` (pure HTTPS, no Docker/ORAS)
+#   2. Downloading from GitHub Releases (`--source release`) or `--release-base-url`
+#   3. Installing from a local archive via `--archive <path>`
 #
 # SHA-256 verification is mandatory unless `--skip-checksum` is explicitly set.
 # =============================================================================
@@ -19,6 +20,10 @@ set -euo pipefail
 VERSION="7.1.5"
 TARGET=""
 REPOSITORY="XYZ1024-alt/Forma"
+SOURCE="ghcr"
+OCI_REGISTRY="ghcr.io"
+OCI_REPO=""
+OCI_TAG=""
 TAG=""
 RELEASE_BASE_URL=""
 ARCHIVE_PATH=""
@@ -45,7 +50,11 @@ Options:
   --version <ver>           FFmpeg bundle version (default: 7.1.5)
   --target <triple>         Target triple (default: auto-detected host target)
   --repo <owner/repo>       GitHub repository (default: XYZ1024-alt/Forma)
-  --tag <tag>               GitHub Release tag (default: ffmpeg-libs-<version>)
+  --source <ghcr|release>   Download source (default: ghcr)
+  --oci-registry <host>     OCI registry host (default: ghcr.io)
+  --oci-repo <owner/name>   OCI repository path (default: <repo-lower>-ffmpeg-libs)
+  --oci-tag <tag>           OCI artifact tag (default: <version>-<target>)
+  --tag <tag>               GitHub Release tag when --source release (default: ffmpeg-libs-<version>)
   --release-base-url <url>  Custom base URL for archive + .sha256 downloads
   --archive <path>          Use a local .tar.gz archive instead of downloading
   --sha256 <hex>            Expected SHA-256 hex digest (overrides sidecar/remote .sha256)
@@ -146,30 +155,29 @@ download_file() {
   return 1
 }
 
-download_github_api_asset() {
-  local asset_api_url="$1"
-  local token="$2"
-  local out="$3"
+download_with_auth_redirect() {
+  local url="$1"
+  local out="$2"
+  shift 2
+  local auth_headers=("$@")
   local max_attempts=3
   local attempt headers_file status location
 
-  headers_file="${WORK_TMP}/api-headers.$$.txt"
+  headers_file="${WORK_TMP}/redirect-headers.$$.txt"
   for ((attempt = 1; attempt <= max_attempts; attempt++)); do
-    log "Downloading GitHub Release asset via API: ${asset_api_url} (attempt ${attempt}/${max_attempts})"
+    log "Downloading authenticated blob: ${url} (attempt ${attempt}/${max_attempts})"
     rm -f "$out" "$headers_file"
     status="$(curl -sS --connect-timeout 30 --max-time 60 \
       -D "$headers_file" \
       -o "$out" \
       -w '%{http_code}' \
-      -H "Authorization: Bearer ${token}" \
-      -H "Accept: application/octet-stream" \
-      -H "User-Agent: Forma-fetch-ffmpeg-libs" \
-      -H "X-GitHub-Api-Version: 2022-11-28" \
-      "$asset_api_url" || true)"
+      ${auth_headers[@]+"${auth_headers[@]}"} \
+      "$url" || true)"
     case "$status" in
       301|302|303|307|308)
         location="$(awk 'tolower($1)=="location:" { sub(/^[^:]+:[[:space:]]*/, ""); sub(/\r$/, ""); print; exit }' "$headers_file")"
         rm -f "$headers_file" "$out"
+        # Follow signed CDN redirect WITHOUT forwarding the registry/GitHub Authorization header.
         if [[ -n "$location" ]] && download_file "$location" "$out" 1; then
           return 0
         fi
@@ -182,7 +190,7 @@ download_github_api_asset() {
         ;;
       *)
         rm -f "$headers_file" "$out"
-        log "GitHub API asset request returned HTTP ${status:-unknown}"
+        log "Authenticated request returned HTTP ${status:-unknown}"
         ;;
     esac
     if [[ "$attempt" -lt "$max_attempts" ]]; then
@@ -190,6 +198,159 @@ download_github_api_asset() {
     fi
   done
   return 1
+}
+
+extract_json_token() {
+  local json_file="$1"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$json_file" <<'PY'
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+tok = data.get("token", "")
+if not tok:
+    sys.exit(1)
+print(tok)
+PY
+  elif command -v jq >/dev/null 2>&1; then
+    jq -er '.token' "$json_file"
+  else
+    sed -nE 's/.*"token"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' "$json_file" | head -n 1
+  fi
+}
+
+get_oci_bearer_token() {
+  local registry="$1"
+  local oci_repo="$2"
+  local gh_token="${3:-}"
+  local token_url="https://${registry}/token?service=${registry}&scope=repository:${oci_repo}:pull"
+  local token_json="${WORK_TMP}/oci-token.json"
+  local bearer=""
+
+  if [[ -n "$gh_token" ]]; then
+    local basic
+    basic="$(printf 'token:%s' "$gh_token" | base64 | tr -d '\r\n')"
+    if curl -fsSL --connect-timeout 30 --max-time 60 \
+      -H "Authorization: Basic ${basic}" \
+      -H "User-Agent: Forma-fetch-ffmpeg-libs" \
+      -o "$token_json" \
+      "$token_url" 2>/dev/null; then
+      bearer="$(extract_json_token "$token_json" || true)"
+      if [[ -n "$bearer" ]]; then
+        printf '%s' "$bearer"
+        return 0
+      fi
+    fi
+    log "Authenticated GHCR token exchange failed; retrying anonymous pull..."
+  fi
+
+  if curl -fsSL --connect-timeout 30 --max-time 60 \
+    -H "User-Agent: Forma-fetch-ffmpeg-libs" \
+    -o "$token_json" \
+    "$token_url"; then
+    bearer="$(extract_json_token "$token_json" || true)"
+    if [[ -n "$bearer" ]]; then
+      printf '%s' "$bearer"
+      return 0
+    fi
+  fi
+
+  die "Failed to obtain GHCR pull token for '${registry}/${oci_repo}'. Ensure the package exists and is Public (or provide GITHUB_TOKEN/GH_TOKEN with read:packages)."
+}
+
+download_from_ghcr() {
+  local registry="$1"
+  local oci_repo="$2"
+  local oci_tag="$3"
+  local archive_name="$4"
+  local out_archive="$5"
+  local out_checksum="$6"
+  local gh_token="${7:-}"
+
+  log "Fetching OCI manifest: ${registry}/${oci_repo}:${oci_tag}"
+  local bearer
+  bearer="$(get_oci_bearer_token "$registry" "$oci_repo" "$gh_token")"
+
+  local manifest_file="${WORK_TMP}/oci-manifest.json"
+  local manifest_url="https://${registry}/v2/${oci_repo}/manifests/${oci_tag}"
+  curl -fsSL --connect-timeout 30 --max-time 60 \
+    -H "Authorization: Bearer ${bearer}" \
+    -H "Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json" \
+    -H "User-Agent: Forma-fetch-ffmpeg-libs" \
+    -o "$manifest_file" \
+    "$manifest_url" || die "Failed to fetch OCI manifest '${registry}/${oci_repo}:${oci_tag}'."
+
+  local parsed
+  if command -v python3 >/dev/null 2>&1; then
+    parsed="$(python3 - "$manifest_file" "$archive_name" <<'PY'
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    manifest = json.load(fh)
+archive_name = sys.argv[2]
+archive_digest = ""
+checksum_digest = ""
+for layer in manifest.get("layers", []):
+    ann = layer.get("annotations") or {}
+    title = ann.get("org.opencontainers.image.title", "")
+    digest = layer.get("digest", "")
+    if title == archive_name:
+        archive_digest = digest
+    elif title == f"{archive_name}.sha256":
+        checksum_digest = digest
+    elif not archive_digest and not title.endswith(".sha256"):
+        archive_digest = digest
+if not archive_digest:
+    raise SystemExit(f"Archive layer '{archive_name}' not found in OCI manifest")
+print(archive_digest)
+print(checksum_digest)
+PY
+)"
+  elif command -v jq >/dev/null 2>&1; then
+    local ad cd
+    ad="$(jq -r --arg name "$archive_name" '(.layers[] | select((.annotations["org.opencontainers.image.title"] // "") == $name) | .digest), (.layers[] | select(((.annotations["org.opencontainers.image.title"] // "") | endswith(".sha256")) | not) | .digest)' "$manifest_file" | head -n 1)"
+    cd="$(jq -r --arg name "${archive_name}.sha256" '.layers[] | select((.annotations["org.opencontainers.image.title"] // "") == $name) | .digest' "$manifest_file" | head -n 1)"
+    [[ -n "$ad" ]] || die "Archive layer '${archive_name}' not found in OCI manifest"
+    parsed="$(printf '%s\n%s\n' "$ad" "$cd")"
+  else
+    die "Either python3 or jq is required to parse OCI manifests from GHCR."
+  fi
+
+  local archive_digest checksum_digest
+  archive_digest="$(sed -n '1p' <<<"$parsed")"
+  checksum_digest="$(sed -n '2p' <<<"$parsed")"
+
+  download_with_auth_redirect \
+    "https://${registry}/v2/${oci_repo}/blobs/${archive_digest}" \
+    "$out_archive" \
+    -H "Authorization: Bearer ${bearer}" \
+    -H "User-Agent: Forma-fetch-ffmpeg-libs" \
+    || die "Failed to download OCI archive blob '${archive_digest}' from '${registry}/${oci_repo}'."
+
+  local sidecar_hash=""
+  if [[ -n "$checksum_digest" ]]; then
+    download_with_auth_redirect \
+      "https://${registry}/v2/${oci_repo}/blobs/${checksum_digest}" \
+      "$out_checksum" \
+      -H "Authorization: Bearer ${bearer}" \
+      -H "User-Agent: Forma-fetch-ffmpeg-libs" \
+      || die "Failed to download OCI checksum blob '${checksum_digest}' from '${registry}/${oci_repo}'."
+    sidecar_hash="$(parse_sha256_text "$(cat "$out_checksum")" "$archive_name")"
+  fi
+
+  local manifest_hash=""
+  if [[ "$archive_digest" =~ ^sha256:([0-9a-fA-F]{64})$ ]]; then
+    manifest_hash="$(printf '%s' "${BASH_REMATCH[1]}" | tr '[:upper:]' '[:lower:]')"
+  fi
+
+  if [[ -n "$manifest_hash" && -n "$sidecar_hash" && "$manifest_hash" != "$sidecar_hash" ]]; then
+    die "OCI manifest digest (${manifest_hash}) disagrees with bundled .sha256 sidecar (${sidecar_hash})."
+  fi
+
+  if [[ -n "$sidecar_hash" ]]; then
+    DISCOVERED_EXPECTED_HASH="$sidecar_hash"
+  else
+    DISCOVERED_EXPECTED_HASH="$manifest_hash"
+  fi
 }
 
 lookup_release_asset_api_url() {
@@ -239,7 +400,11 @@ download_release_asset() {
     asset_api_url="$(lookup_release_asset_api_url "$RELEASE_META_FILE" "$asset_name" || true)"
     [[ -n "$asset_api_url" ]] \
       || die "Release '${EFFECTIVE_TAG}' in '${REPOSITORY}' does not contain asset '${asset_name}'."
-    download_github_api_asset "$asset_api_url" "$EFFECTIVE_TOKEN" "$out_file" \
+    download_with_auth_redirect "$asset_api_url" "$out_file" \
+      -H "Authorization: Bearer ${EFFECTIVE_TOKEN}" \
+      -H "Accept: application/octet-stream" \
+      -H "User-Agent: Forma-fetch-ffmpeg-libs" \
+      -H "X-GitHub-Api-Version: 2022-11-28" \
       || die "Failed to download asset '${asset_name}' via GitHub API."
     return 0
   fi
@@ -393,6 +558,10 @@ while [[ $# -gt 0 ]]; do
     --version)          [[ $# -ge 2 ]] || die "$1 requires a value"; VERSION="$2"; shift 2 ;;
     --target)           [[ $# -ge 2 ]] || die "$1 requires a value"; TARGET="$2"; shift 2 ;;
     --repo)             [[ $# -ge 2 ]] || die "$1 requires a value"; REPOSITORY="$2"; shift 2 ;;
+    --source)           [[ $# -ge 2 ]] || die "$1 requires a value"; SOURCE="$2"; shift 2 ;;
+    --oci-registry)     [[ $# -ge 2 ]] || die "$1 requires a value"; OCI_REGISTRY="$2"; shift 2 ;;
+    --oci-repo)         [[ $# -ge 2 ]] || die "$1 requires a value"; OCI_REPO="$2"; shift 2 ;;
+    --oci-tag)          [[ $# -ge 2 ]] || die "$1 requires a value"; OCI_TAG="$2"; shift 2 ;;
     --tag)              [[ $# -ge 2 ]] || die "$1 requires a value"; TAG="$2"; shift 2 ;;
     --release-base-url) [[ $# -ge 2 ]] || die "$1 requires a value"; RELEASE_BASE_URL="$2"; shift 2 ;;
     --archive)          [[ $# -ge 2 ]] || die "$1 requires a value"; ARCHIVE_PATH="$2"; shift 2 ;;
@@ -405,6 +574,11 @@ while [[ $# -gt 0 ]]; do
     *)                  die "Unknown option: $1 (use --help)" ;;
   esac
 done
+
+case "$SOURCE" in
+  ghcr|release) ;;
+  *) die "Unsupported --source '${SOURCE}' (expected 'ghcr' or 'release')" ;;
+esac
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -421,11 +595,15 @@ DEST_FULL="${DEST_PARENT}/$(basename "$DESTINATION")"
 
 ARCHIVE_NAME="Forma-ffmpeg-libs-${TARGET}-${VERSION}.tar.gz"
 EFFECTIVE_TAG="${TAG:-ffmpeg-libs-${VERSION}}"
+REPO_LOWER="$(printf '%s' "$REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+EFFECTIVE_OCI_REPO="$(printf '%s' "${OCI_REPO:-${REPO_LOWER}-ffmpeg-libs}" | tr '[:upper:]' '[:lower:]')"
+EFFECTIVE_OCI_TAG="${OCI_TAG:-${VERSION}-${TARGET}}"
 EFFECTIVE_TOKEN="${GITHUB_TOKEN_INPUT:-${GH_TOKEN:-${GITHUB_TOKEN:-}}}"
 
 WORK_TMP="$(mktemp -d "${TMPDIR:-/tmp}/forma-ffmpeg-fetch.XXXXXX")"
 RELEASE_META_FILE="${WORK_TMP}/release.json"
 STAGING_DIR=""
+DISCOVERED_EXPECTED_HASH=""
 
 cleanup() {
   rm -rf "$WORK_TMP"
@@ -441,10 +619,21 @@ if [[ -n "$ARCHIVE_PATH" ]]; then
   RESOLVED_ARCHIVE="$(cd "$(dirname "$ARCHIVE_PATH")" && pwd)/$(basename "$ARCHIVE_PATH")"
   EFFECTIVE_ARCHIVE_NAME="$(basename "$RESOLVED_ARCHIVE")"
   log "Using local archive: ${RESOLVED_ARCHIVE}"
-else
+elif [[ -n "$RELEASE_BASE_URL" || "$SOURCE" == "release" ]]; then
   RESOLVED_ARCHIVE="${WORK_TMP}/${ARCHIVE_NAME}"
   EFFECTIVE_ARCHIVE_NAME="$ARCHIVE_NAME"
   download_release_asset "$ARCHIVE_NAME" "$RESOLVED_ARCHIVE"
+else
+  RESOLVED_ARCHIVE="${WORK_TMP}/${ARCHIVE_NAME}"
+  EFFECTIVE_ARCHIVE_NAME="$ARCHIVE_NAME"
+  download_from_ghcr \
+    "$OCI_REGISTRY" \
+    "$EFFECTIVE_OCI_REPO" \
+    "$EFFECTIVE_OCI_TAG" \
+    "$ARCHIVE_NAME" \
+    "$RESOLVED_ARCHIVE" \
+    "${WORK_TMP}/${ARCHIVE_NAME}.sha256" \
+    "$EFFECTIVE_TOKEN"
 fi
 
 # 2. Verify SHA-256
@@ -455,6 +644,8 @@ else
   EXPECTED_HASH=""
   if [[ -n "$SHA256_INPUT" ]]; then
     EXPECTED_HASH="$(parse_sha256_text "$SHA256_INPUT" "$EFFECTIVE_ARCHIVE_NAME")"
+  elif [[ -n "$DISCOVERED_EXPECTED_HASH" ]]; then
+    EXPECTED_HASH="$DISCOVERED_EXPECTED_HASH"
   elif [[ -n "$ARCHIVE_PATH" ]]; then
     SIDECAR="${RESOLVED_ARCHIVE}.sha256"
     [[ -f "$SIDECAR" ]] || die "Checksum file not found at '${SIDECAR}'. Pass --sha256 <hex>, place a sidecar .sha256 file next to the archive, or pass --skip-checksum."

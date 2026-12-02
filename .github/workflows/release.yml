@@ -5,9 +5,9 @@ name: release
 # Linux x64, then attaches all archives and SHA-256 checksums to a single
 # GitHub Release tagged v<Cargo.toml version>.
 #
-# Prebuilt FFmpeg static bundles are automatically reused from the matching
-# `ffmpeg-libs-<ver>` GitHub Release when available, with automatic on-the-fly
-# source build fallback if a platform's prebuilt bundle has not been published yet.
+# Prebuilt FFmpeg static bundles are automatically reused from GitHub Packages
+# (`ghcr.io/<owner>/<repo>-ffmpeg-libs:<ver>-<target>`) when available, with
+# automatic on-the-fly source build fallback if a target bundle is not published.
 on:
   workflow_dispatch:
     inputs:
@@ -24,6 +24,7 @@ on:
 
 permissions:
   contents: write
+  packages: read
 
 jobs:
   build:
@@ -125,7 +126,6 @@ jobs:
             try {
               ./scripts/fetch-ffmpeg-libs.ps1 `
                 -Version $ffVer `
-                -Tag "ffmpeg-libs-$ffVer" `
                 -Repository "${{ github.repository }}" `
                 -Target '${{ matrix.target }}'
             } catch {
@@ -151,7 +151,6 @@ jobs:
             ff_ver="${{ steps.meta.outputs.ffmpeg_version }}"
             if ! bash scripts/fetch-ffmpeg-libs.sh \
               --version "${ff_ver}" \
-              --tag "ffmpeg-libs-${ff_ver}" \
               --repo "${{ github.repository }}" \
               --target "${{ matrix.target }}"; then
               echo "::warning::Prebuilt FFmpeg bundle unavailable for ${{ matrix.target }}; falling back to building from source."

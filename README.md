@@ -102,7 +102,7 @@ Download the latest release archive (and matching `.sha256` checksum) from [**Gi
 
 ### 1. Fetch the Prebuilt Static FFmpeg Bundle
 
-Forma links against a pinned, trimmed FFmpeg 7.1.5 LTS static library bundle (`include/`, `lib/`, `licenses/`, `manifest.json`):
+Forma links against a pinned, trimmed FFmpeg 7.1.5 LTS static library bundle (`include/`, `lib/`, `licenses/`, `manifest.json`) hosted as OCI artifacts on GitHub Packages (`ghcr.io/xyz1024-alt/forma-ffmpeg-libs`):
 
 ```powershell
 # Windows (PowerShell)
@@ -143,8 +143,8 @@ cargo test --bin forma
 
 ### CI One-Click Multi-Platform Release
 
-- **Prebuilt FFmpeg Static Libs (`.github/workflows/ffmpeg-libs.yml`)**: Run manually with `publish_release: true` to build and publish/update trimmed FFmpeg 7.1.5 bundles for Windows x64, macOS Apple Silicon, and Linux x64 to GitHub Release `ffmpeg-libs-7.1.5`.
-- **One-Click Release (`.github/workflows/release.yml`)**: Run manually from the Actions tab to build, test, and package Windows (`.zip`), macOS (`.dmg`), and Linux (`.tar.gz`) in parallel and attach all archives + `.sha256` checksums to a single GitHub Release `v<version>`. Prebuilt FFmpeg bundles are reused automatically when present, with automatic source-build fallback if any target's bundle is not yet published.
+- **Prebuilt FFmpeg Static Libs (`.github/workflows/ffmpeg-libs.yml`)**: Run manually to build and publish trimmed FFmpeg 7.1.5 bundles for Windows x64, macOS Apple Silicon, and Linux x64 to GitHub Packages (`ghcr.io/xyz1024-alt/forma-ffmpeg-libs:<version>-<target>`), keeping the Releases page dedicated exclusively to Forma app releases.
+- **One-Click Release (`.github/workflows/release.yml`)**: Run manually from the Actions tab to build, test, and package Windows (`.zip`), macOS (`.dmg`), and Linux (`.tar.gz`) in parallel and attach all archives + `.sha256` checksums to a single GitHub Release `v<version>`. Prebuilt FFmpeg bundles are reused automatically from GHCR when present, with automatic source-build fallback if any target's bundle is not yet published.
 
 ## Architecture Overview
 

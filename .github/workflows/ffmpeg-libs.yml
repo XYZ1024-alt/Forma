@@ -18,19 +18,25 @@ on:
           - windows
           - macos
           - linux
-      tag:
-        description: "Release tag (optional; defaults to ffmpeg-libs-<ffmpeg_version>)"
+      publish_package:
+        description: "Publish built archives to GitHub Packages (ghcr.io OCI artifacts)"
         required: false
-        default: ""
-        type: string
+        default: true
+        type: boolean
       publish_release:
-        description: "Publish/update a GitHub Release with the built archives"
+        description: "Also publish/update a legacy GitHub Release (make_latest=false)"
         required: false
         default: false
         type: boolean
+      tag:
+        description: "Optional Release tag when publish_release=true (defaults to ffmpeg-libs-<ffmpeg_version>)"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: write
+  packages: write
 
 jobs:
   plan:
@@ -439,8 +445,113 @@ jobs:
             dist/ffmpeg-libs/${{ matrix.target }}/manifest.json
           if-no-files-found: error
 
+  publish-package:
+    name: Publish to GitHub Packages (GHCR)
+    needs: build
+    if: ${{ inputs.publish_package }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built bundle artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: package-artifacts
+          pattern: Forma-ffmpeg-libs-*
+          merge-multiple: true
+
+      - name: Install ORAS CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          ORAS_VERSION="1.4.0"
+          curl -fsSL "https://github.com/oras-project/oras/releases/download/v${ORAS_VERSION}/oras_${ORAS_VERSION}_linux_amd64.tar.gz" \
+            | sudo tar -xz -C /usr/local/bin oras
+          oras version
+
+      - name: Push OCI artifacts to GHCR and verify fetch scripts
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          repo_lower="$(printf '%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          oci_repo="${repo_lower}-ffmpeg-libs"
+
+          printf '%s' "${GITHUB_TOKEN}" | oras login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+
+          {
+            echo "### Published FFmpeg Static Bundles (GHCR)"
+            echo ""
+            echo "| Target | OCI Reference | SHA-256 |"
+            echo "| :--- | :--- | :--- |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          shopt -s nullglob
+          archives=(package-artifacts/Forma-ffmpeg-libs-*.zip package-artifacts/Forma-ffmpeg-libs-*.tar.gz)
+          if [[ "${#archives[@]}" -eq 0 ]]; then
+            echo "ERROR: No built FFmpeg archives found under package-artifacts/" >&2
+            exit 1
+          fi
+
+          for archive_path in "${archives[@]}"; do
+            archive_name="$(basename "$archive_path")"
+            if [[ "$archive_name" =~ ^Forma-ffmpeg-libs-(.+)-([0-9]+\.[0-9]+\.[0-9]+)\.(zip|tar\.gz)$ ]]; then
+              target="${BASH_REMATCH[1]}"
+              ff_ver="${BASH_REMATCH[2]}"
+              ext="${BASH_REMATCH[3]}"
+            else
+              echo "ERROR: Unexpected archive filename: ${archive_name}" >&2
+              exit 1
+            fi
+
+            if [[ "$ext" == "zip" ]]; then
+              media_type="application/zip"
+            else
+              media_type="application/gzip"
+            fi
+
+            oci_ref="ghcr.io/${oci_repo}:${ff_ver}-${target}"
+            echo "Pushing ${archive_name} -> ${oci_ref}"
+            (
+              cd package-artifacts
+              oras push "${oci_ref}" \
+                --artifact-type "application/vnd.forma.ffmpeg-libs.v1" \
+                --annotation "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+                --annotation "org.opencontainers.image.description=Trimmed static FFmpeg ${ff_ver} LTS libraries for Forma (${target})" \
+                --annotation "org.opencontainers.image.licenses=GPL-2.0-or-later" \
+                --annotation "org.opencontainers.image.version=${ff_ver}" \
+                "${archive_name}:${media_type}" \
+                "${archive_name}.sha256:text/plain"
+            )
+
+            sha_hex="$(awk '{print tolower($1)}' "${archive_path}.sha256")"
+            echo "| \`${target}\` | \`${oci_ref}\` | \`${sha_hex}\` |" >> "$GITHUB_STEP_SUMMARY"
+
+            # Live end-to-end verification of our pure-HTTPS GHCR fetch scripts
+            verify_dir="${RUNNER_TEMP}/ghcr-verify-${target}"
+            rm -rf "${verify_dir}"
+            if [[ "$ext" == "zip" ]]; then
+              pwsh -NoProfile -File scripts/fetch-ffmpeg-libs.ps1 \
+                -Version "${ff_ver}" \
+                -Target "${target}" \
+                -Repository "${GITHUB_REPOSITORY}" \
+                -Destination "${verify_dir}" \
+                -Force
+            else
+              bash scripts/fetch-ffmpeg-libs.sh \
+                --version "${ff_ver}" \
+                --target "${target}" \
+                --repo "${GITHUB_REPOSITORY}" \
+                --destination "${verify_dir}" \
+                --force
+            fi
+            rm -rf "${verify_dir}"
+          done
+
   publish:
-    name: Publish GitHub Release
+    name: Publish Legacy GitHub Release
     needs: build
     if: ${{ inputs.publish_release }}
     runs-on: ubuntu-24.04
@@ -480,6 +591,7 @@ jobs:
           name: FFmpeg ${{ steps.release_meta.outputs.ffmpeg_version }} Trimmed Static Libs
           draft: false
           prerelease: false
+          make_latest: false
           fail_on_unmatched_files: true
           body: |
             Prebuilt trimmed FFmpeg ${{ steps.release_meta.outputs.ffmpeg_version }} LTS static library dev bundles for Forma.
