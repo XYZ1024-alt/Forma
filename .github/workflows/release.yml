@@ -74,7 +74,6 @@ jobs:
               (no runtime extraction to `%LOCALAPPDATA%` and no external `ffmpeg.exe` process)
             - Combined binary is distributed under GPLv2+ (includes `libx264` and GPL FFmpeg
               components); full license texts are bundled under `licenses/`
-            - Review the draft, then click "Publish release"
           files: |
             dist/Forma-windows-x86_64-v${{ env.FORMA_VERSION }}.zip
             dist/Forma-windows-x86_64-v${{ env.FORMA_VERSION }}.zip.sha256
