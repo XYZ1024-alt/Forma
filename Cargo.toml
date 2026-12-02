@@ -2,6 +2,13 @@
 name = "forma"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.95.0"
+description = "Lightweight, single-binary system-tray media converter and quick video editor for Windows, built with Rust, GPUI, and statically linked FFmpeg."
+readme = "README.md"
+repository = "https://github.com/XYZ1024-alt/Forma"
+license = "MIT"
+keywords = ["media-converter", "video-editor", "ffmpeg", "gpui", "system-tray"]
+categories = ["multimedia", "multimedia::video", "multimedia::audio", "multimedia::images", "gui"]
 autobins = false
 
 [[bin]]
