@@ -370,7 +370,7 @@ pub(super) fn render_completed_view(
         )
         .when_some(size_comparison, |card, chip| card.child(chip))
         .when(has_failed, |card| {
-            card.child(render_failed_items_list(summary, strings, theme))
+            card.child(render_failed_items_list(summary, theme))
         })
         .when_some(action_error.as_deref(), |card, err| {
             card.child(
@@ -432,7 +432,7 @@ pub(super) fn render_error_view(
         }
         AppError::Conversion(failure) => (
             strings.conversion_failed,
-            Some(failure_message(failure, &strings).to_owned()),
+            Some(failure_message(failure).to_owned()),
         ),
     };
 
@@ -1335,11 +1335,7 @@ fn render_size_comparison_chip(
         .when_some(delta_badge, |row, badge| row.child(badge))
 }
 
-fn render_failed_items_list(
-    summary: &BatchSummary,
-    strings: Strings,
-    theme: &Theme,
-) -> Stateful<Div> {
+fn render_failed_items_list(summary: &BatchSummary, theme: &Theme) -> Stateful<Div> {
     div()
         .id("completed-failed-list")
         .w_full()
@@ -1355,7 +1351,7 @@ fn render_failed_items_list(
                 .enumerate()
                 .map(|(index, (path, failure))| {
                     let name = truncate_filename(&display_file_name(path), 40);
-                    let detail = failure_message(failure, &strings).to_owned();
+                    let detail = failure_message(failure).to_owned();
 
                     div()
                         .id(("completed-failed-item", index))
@@ -1551,9 +1547,8 @@ fn selection_error_message(error: SelectionError, strings: Strings) -> &'static 
     }
 }
 
-fn failure_message<'a>(failure: &'a ConversionFailure, strings: &'a Strings) -> &'a str {
+fn failure_message(failure: &ConversionFailure) -> &str {
     match failure {
-        ConversionFailure::FfmpegNotFound => strings.ffmpeg_not_found,
         ConversionFailure::Other(message) => message.as_str(),
     }
 }

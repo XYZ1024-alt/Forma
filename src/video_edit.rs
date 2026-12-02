@@ -1,14 +1,14 @@
 use std::{
-    io,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
     sync::mpsc::Sender,
     thread,
 };
 
 use crate::{
-    embedded,
-    formats::{OutputFormat, QualityPreset, detect_video_format, video_encoder_args},
+    formats::{
+        OutputFormat, QualityPreset, QualitySetting, apply_video_encoder_spec, detect_video_format,
+    },
+    media_ffi::{self, ProbeInfo, RemuxSpec, TranscodeSpec},
     notify::UiNotifier,
 };
 
@@ -122,10 +122,10 @@ pub struct VideoEditSettings {
     pub output_dir: Option<PathBuf>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BuiltFfmpegArgs {
-    pub pre_input: Vec<String>,
-    pub post_input: Vec<String>,
+#[derive(Debug, Clone, PartialEq)]
+pub enum VideoEditJobSpec {
+    Remux(RemuxSpec),
+    Transcode(Box<TranscodeSpec>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,9 +147,6 @@ pub enum ProbeEvent {
         request_id: u64,
         result: Result<VideoMetadata, String>,
     },
-    FfmpegNotFound {
-        request_id: u64,
-    },
 }
 
 #[derive(Debug)]
@@ -157,10 +154,6 @@ pub struct ThumbnailEvent {
     pub request_id: u64,
     pub slot: ThumbnailSlot,
     pub result: Result<ThumbnailFrame, String>,
-}
-
-fn push_args(args: &mut Vec<String>, items: &[&str]) {
-    args.extend(items.iter().map(|item| (*item).to_owned()));
 }
 
 impl VideoEditSettings {
@@ -252,45 +245,24 @@ impl VideoEditSettings {
         (end - start).max(MIN_CLIP_DURATION_SECS) / self.speed.factor()
     }
 
-    pub fn build_ffmpeg_args(&self, metadata: &VideoMetadata) -> BuiltFfmpegArgs {
+    pub fn build_job_spec(&self, metadata: &VideoMetadata) -> VideoEditJobSpec {
         let (start, end) = self.clamped_range(metadata.duration_secs);
         let has_trim = self.has_trim(metadata.duration_secs);
 
-        // Place -ss and -t before -i so FFmpeg slices the input stream directly.
-        // That ensures speed filters operate on the exact trimmed input span.
-        let mut pre_input = Vec::new();
-        if start > 0.01 {
-            pre_input.push("-ss".to_owned());
-            pre_input.push(format!("{start:.3}"));
-        }
-        if has_trim {
-            let clip_secs = (end - start).max(MIN_CLIP_DURATION_SECS);
-            pre_input.push("-t".to_owned());
-            pre_input.push(format!("{clip_secs:.3}"));
-        }
+        let start_secs = (start > 0.01).then_some(start);
+        let duration_secs = has_trim.then(|| (end - start).max(MIN_CLIP_DURATION_SECS));
+        let expected_duration_secs = Some(self.expected_output_duration(metadata));
 
-        let mut post_input = Vec::new();
         if self.uses_stream_copy(metadata) {
-            push_args(
-                &mut post_input,
-                &[
-                    "-map",
-                    "0:v:0",
-                    "-map",
-                    "0:a?",
-                    "-c",
-                    "copy",
-                    "-avoid_negative_ts",
-                    "make_zero",
-                ],
-            );
-            if matches!(self.output_format, OutputFormat::Mp4 | OutputFormat::Mov) {
-                push_args(&mut post_input, &["-movflags", "+faststart"]);
-            }
-            return BuiltFfmpegArgs {
-                pre_input,
-                post_input,
-            };
+            return VideoEditJobSpec::Remux(RemuxSpec {
+                output_format_name: None,
+                start_secs,
+                duration_secs,
+                include_audio: true,
+                faststart: matches!(self.output_format, OutputFormat::Mp4 | OutputFormat::Mov),
+                muxer_opts: Vec::new(),
+                expected_duration_secs,
+            });
         }
 
         let mut video_filters = Vec::new();
@@ -338,18 +310,7 @@ impl VideoEditSettings {
         }
 
         let include_audio = metadata.has_audio && !self.muted && self.volume_percent > 0;
-        if include_audio {
-            push_args(&mut post_input, &["-map", "0:v:0", "-map", "0:a:0"]);
-        } else {
-            push_args(&mut post_input, &["-map", "0:v:0"]);
-        }
-
-        if !video_filters.is_empty() {
-            post_input.push("-vf".to_owned());
-            post_input.push(video_filters.join(","));
-        }
-
-        if include_audio {
+        let audio_filtergraph = if include_audio {
             let mut audio_filters = Vec::new();
             if self.volume_percent != 100 {
                 audio_filters.push(format!(
@@ -360,25 +321,30 @@ impl VideoEditSettings {
             if self.speed != SpeedPreset::X1 {
                 audio_filters.push(format!("atempo={}", self.speed.factor()));
             }
-            if !audio_filters.is_empty() {
-                post_input.push("-af".to_owned());
-                post_input.push(audio_filters.join(","));
-            }
-        }
+            (!audio_filters.is_empty()).then(|| audio_filters.join(","))
+        } else {
+            None
+        };
 
-        post_input.extend(video_encoder_args(
+        let mut spec = TranscodeSpec {
+            start_secs,
+            duration_secs,
+            video_filtergraph: (!video_filters.is_empty()).then(|| video_filters.join(",")),
+            audio_filtergraph,
+            audio_optional: false,
+            expected_duration_secs,
+            track_progress: true,
+            ..TranscodeSpec::default()
+        };
+
+        apply_video_encoder_spec(
+            &mut spec,
             self.output_format,
-            self.quality,
+            QualitySetting::Preset(self.quality),
             include_audio,
-        ));
-        if !include_audio && !post_input.iter().any(|arg| arg == "-an") {
-            post_input.push("-an".to_owned());
-        }
+        );
 
-        BuiltFfmpegArgs {
-            pre_input,
-            post_input,
-        }
+        VideoEditJobSpec::Transcode(Box::new(spec))
     }
 }
 
@@ -462,18 +428,6 @@ fn parse_non_negative_seconds(part: &str) -> Option<f64> {
     (value.is_finite() && value >= 0.0).then_some(value)
 }
 
-fn ffmpeg_command(ffmpeg_path: &Path) -> Command {
-    let mut command = Command::new(ffmpeg_path);
-    command.stdin(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-    command
-}
-
 pub fn spawn_video_probe(
     request_id: u64,
     input: PathBuf,
@@ -489,202 +443,30 @@ pub fn spawn_video_probe(
 }
 
 fn probe_video_sync(request_id: u64, input: &Path) -> ProbeEvent {
-    let ffmpeg_path = match embedded::ffmpeg_path() {
-        Ok(path) => path,
-        Err(error) => {
-            return ProbeEvent::Finished {
-                request_id,
-                result: Err(format!("{error:#}")),
-            };
-        }
-    };
-
-    let output = match ffmpeg_command(&ffmpeg_path)
-        .arg("-hide_banner")
-        .arg("-i")
-        .arg(input.as_os_str())
-        .output()
-    {
-        Ok(output) => output,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return ProbeEvent::FfmpegNotFound { request_id };
-        }
-        Err(error) => {
-            return ProbeEvent::Finished {
-                request_id,
-                result: Err(format!("failed to start FFmpeg: {error}")),
-            };
-        }
-    };
-
-    let stderr = String::from_utf8_lossy(&output.stderr);
     let source_format = detect_video_format(input).unwrap_or(OutputFormat::Mp4);
-    let result = parse_probe_stderr(&stderr, source_format);
+    let result = media_ffi::probe(input)
+        .map_err(|error| error.to_string())
+        .and_then(|info| metadata_from_probe_info(info, source_format));
     ProbeEvent::Finished { request_id, result }
 }
 
-fn parse_probe_stderr(stderr: &str, source_format: OutputFormat) -> Result<VideoMetadata, String> {
-    let mut duration_secs: Option<f64> = None;
-    let mut has_video = false;
-    let mut has_audio = false;
-    let mut dimensions: Option<(u32, u32)> = None;
-    let mut in_primary_video_stream = false;
-    let mut swap_dimensions = false;
-
-    for raw_line in stderr.lines() {
-        let trimmed = raw_line.trim();
-        if trimmed.starts_with("Output #") {
-            break;
-        }
-
-        if duration_secs.is_none()
-            && let Some(after_duration) = trimmed.strip_prefix("Duration:")
-        {
-            let duration_token = after_duration.split(',').next().unwrap_or("").trim();
-            if let Some(parsed) = parse_timestamp(duration_token)
-                && parsed > 0.0
-            {
-                duration_secs = Some(parsed);
-            }
-            continue;
-        }
-
-        if trimmed.starts_with("Stream #") {
-            if let Some((_, video_details)) = trimmed.split_once(": Video:") {
-                if !trimmed.contains("(attached pic)") && !has_video {
-                    has_video = true;
-                    in_primary_video_stream = true;
-                    dimensions = parse_video_dimensions(video_details);
-                } else {
-                    in_primary_video_stream = false;
-                }
-            } else if trimmed.contains(": Audio:") {
-                has_audio = true;
-                in_primary_video_stream = false;
-            } else {
-                in_primary_video_stream = false;
-            }
-            continue;
-        }
-
-        if in_primary_video_stream && let Some(degrees) = parse_rotation_degrees(trimmed) {
-            swap_dimensions = is_quarter_turn(degrees);
-        }
+fn metadata_from_probe_info(
+    info: ProbeInfo,
+    source_format: OutputFormat,
+) -> Result<VideoMetadata, String> {
+    if !info.has_video {
+        return Err("no video stream found in file".to_owned());
     }
-
-    if !has_video {
-        return Err(extract_probe_error(stderr, "no video stream found in file"));
-    }
-
-    let Some(duration_secs) = duration_secs else {
-        return Err(extract_probe_error(
-            stderr,
-            "could not determine video duration",
-        ));
+    let Some(duration_secs) = info.duration_secs else {
+        return Err("could not determine video duration".to_owned());
     };
-
-    let (width, height) = match dimensions {
-        Some((width, height)) if swap_dimensions => (Some(height), Some(width)),
-        Some((width, height)) => (Some(width), Some(height)),
-        None => (None, None),
-    };
-
     Ok(VideoMetadata {
         duration_secs,
-        width,
-        height,
-        has_audio,
+        width: info.width,
+        height: info.height,
+        has_audio: info.has_audio,
         source_format,
     })
-}
-
-fn parse_video_dimensions(video_details: &str) -> Option<(u32, u32)> {
-    let mut top_level = String::with_capacity(video_details.len());
-    let mut paren_depth: u32 = 0;
-    let mut bracket_depth: u32 = 0;
-
-    for ch in video_details.chars() {
-        match ch {
-            '(' => paren_depth += 1,
-            ')' => paren_depth = paren_depth.saturating_sub(1),
-            '[' => bracket_depth += 1,
-            ']' => bracket_depth = bracket_depth.saturating_sub(1),
-            _ if paren_depth == 0 && bracket_depth == 0 => top_level.push(ch),
-            _ => {}
-        }
-    }
-
-    for token in top_level.split(|ch: char| ch == ',' || ch.is_ascii_whitespace()) {
-        if let Some(dims) = parse_dimension_token(token) {
-            return Some(dims);
-        }
-    }
-
-    None
-}
-
-fn parse_dimension_token(token: &str) -> Option<(u32, u32)> {
-    let (width_str, height_str) = token.split_once('x')?;
-    if width_str.is_empty()
-        || height_str.is_empty()
-        || width_str.starts_with('0')
-        || height_str.starts_with('0')
-        || !width_str.bytes().all(|byte| byte.is_ascii_digit())
-        || !height_str.bytes().all(|byte| byte.is_ascii_digit())
-    {
-        return None;
-    }
-
-    let width = width_str.parse::<u32>().ok()?;
-    let height = height_str.parse::<u32>().ok()?;
-    (width > 0 && height > 0).then_some((width, height))
-}
-
-fn parse_rotation_degrees(trimmed_line: &str) -> Option<f64> {
-    if let Some((_, after_displaymatrix)) = trimmed_line.split_once("displaymatrix:")
-        && let Some((_, after_rotation)) = after_displaymatrix.split_once("rotation of")
-    {
-        let token = after_rotation.split_whitespace().next()?;
-        let degrees = token.parse::<f64>().ok()?;
-        return degrees.is_finite().then_some(degrees);
-    }
-
-    if let Some(after_rotate) = trimmed_line.strip_prefix("rotate")
-        && let Some((padding, value)) = after_rotate.split_once(':')
-        && padding.trim().is_empty()
-    {
-        let degrees = value.trim().parse::<f64>().ok()?;
-        return degrees.is_finite().then_some(degrees);
-    }
-
-    None
-}
-
-fn is_quarter_turn(degrees: f64) -> bool {
-    if !degrees.is_finite() {
-        return false;
-    }
-    let normalized = (degrees.round() as i64).rem_euclid(360);
-    normalized == 90 || normalized == 270
-}
-
-fn extract_probe_error(stderr: &str, fallback: &str) -> String {
-    for raw_line in stderr.lines().rev() {
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty()
-            || trimmed == "At least one output file must be specified"
-            || raw_line.starts_with("  ")
-            || trimmed.starts_with("Input #")
-            || trimmed.starts_with("Output #")
-            || trimmed.starts_with("Metadata:")
-            || trimmed.starts_with("Duration:")
-            || trimmed.starts_with("Stream #")
-        {
-            continue;
-        }
-        return trimmed.to_owned();
-    }
-    fallback.to_owned()
 }
 
 pub fn spawn_thumbnail_extract(
@@ -726,106 +508,33 @@ fn clamp_thumbnail_seek(timestamp_secs: f64, duration_secs: f64) -> f64 {
     safe_timestamp.clamp(0.0, max_seek)
 }
 
-fn thumbnail_retry_seek_args(timestamp_secs: f64, duration_secs: f64) -> [&'static str; 2] {
-    let safe_duration = if duration_secs.is_finite() && duration_secs > 0.0 {
-        duration_secs
-    } else {
-        0.0
-    };
-    let safe_timestamp = if timestamp_secs.is_finite() {
-        timestamp_secs
-    } else {
-        0.0
-    };
-
-    if safe_duration > 0.0
-        && safe_timestamp > 0.0
-        && safe_timestamp >= (safe_duration - 0.5).max(0.0)
-    {
-        ["-sseof", "-0.15"]
-    } else {
-        ["-ss", "0.0"]
-    }
-}
-
 fn extract_thumbnail_sync(
     input: &Path,
     timestamp_secs: f64,
     duration_secs: f64,
 ) -> Result<ThumbnailFrame, String> {
-    let ffmpeg_path = embedded::ffmpeg_path().map_err(|error| format!("{error:#}"))?;
     let seek_secs = clamp_thumbnail_seek(timestamp_secs, duration_secs);
-    let seek_arg = format!("{seek_secs:.3}");
-
-    match run_thumbnail_attempt(&ffmpeg_path, input, &["-ss", &seek_arg])? {
-        ThumbnailAttempt::Frame(frame) => Ok(frame),
-        ThumbnailAttempt::Incomplete(first_diagnostic) => {
-            let retry_args = thumbnail_retry_seek_args(timestamp_secs, duration_secs);
-            match run_thumbnail_attempt(&ffmpeg_path, input, &retry_args)? {
-                ThumbnailAttempt::Frame(frame) => Ok(frame),
-                ThumbnailAttempt::Incomplete(retry_diagnostic) => Err(retry_diagnostic
-                    .or(first_diagnostic)
-                    .unwrap_or_else(|| "failed to extract preview frame".to_owned())),
-            }
-        }
+    let rgba = media_ffi::thumbnail(
+        input,
+        seek_secs,
+        THUMBNAIL_WIDTH as u32,
+        THUMBNAIL_HEIGHT as u32,
+    )
+    .map_err(|error| error.to_string())?;
+    if rgba.len() != THUMBNAIL_RGBA_BYTES {
+        return Err("failed to extract preview frame".to_owned());
     }
-}
-
-enum ThumbnailAttempt {
-    Frame(ThumbnailFrame),
-    Incomplete(Option<String>),
-}
-
-fn run_thumbnail_attempt(
-    ffmpeg_path: &Path,
-    input: &Path,
-    seek_args: &[&str],
-) -> Result<ThumbnailAttempt, String> {
-    let filter = format!(
-        "scale={THUMBNAIL_WIDTH}:{THUMBNAIL_HEIGHT}:force_original_aspect_ratio=decrease,pad={THUMBNAIL_WIDTH}:{THUMBNAIL_HEIGHT}:(ow-iw)/2:(oh-ih)/2:color=0x1E1E1E"
-    );
-
-    let output = ffmpeg_command(ffmpeg_path)
-        .args(["-hide_banner", "-loglevel", "error"])
-        .args(seek_args)
-        .arg("-i")
-        .arg(input.as_os_str())
-        .args([
-            "-frames:v",
-            "1",
-            "-vf",
-            &filter,
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgba",
-            "pipe:1",
-        ])
-        .output()
-        .map_err(|error| format!("failed to start FFmpeg: {error}"))?;
-
-    if output.stdout.len() >= THUMBNAIL_RGBA_BYTES {
-        let mut rgba = output.stdout;
-        rgba.truncate(THUMBNAIL_RGBA_BYTES);
-        return Ok(ThumbnailAttempt::Frame(ThumbnailFrame {
-            width: THUMBNAIL_WIDTH,
-            height: THUMBNAIL_HEIGHT,
-            rgba,
-        }));
-    }
-
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let diagnostic = stderr
-        .lines()
-        .rev()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .map(str::to_owned);
-    Ok(ThumbnailAttempt::Incomplete(diagnostic))
+    Ok(ThumbnailFrame {
+        width: THUMBNAIL_WIDTH,
+        height: THUMBNAIL_HEIGHT,
+        rgba,
+    })
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::media_ffi::KvOption;
+
     use super::*;
 
     fn sample_metadata(source_format: OutputFormat, has_audio: bool) -> VideoMetadata {
@@ -836,10 +545,6 @@ mod tests {
             has_audio,
             source_format,
         }
-    }
-
-    fn string_vec(items: &[&str]) -> Vec<String> {
-        items.iter().map(|item| (*item).to_owned()).collect()
     }
 
     fn assert_approx(actual: f64, expected: f64) {
@@ -965,68 +670,43 @@ mod tests {
     }
 
     #[test]
-    fn parses_standard_probe_stderr_with_audio() {
-        let stderr = "\
-Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'demo.mp4':
-  Metadata:
-    major_brand     : isom
-  Duration: 00:01:23.45, start: 0.000000, bitrate: 2450 kb/s
-  Stream #0:0[0x1](und): Video: h264 (High) (avc1 / 0x31637661), yuv420p(tv, bt709, progressive), 1920x1080 [SAR 1:1 DAR 16:9], 2310 kb/s, 30 fps, 30 tbr, 15360 tbn (default)
-  Stream #0:1[0x2](und): Audio: aac (LC) (mp4a / 0x6134706D), 48000 Hz, stereo, fltp, 128 kb/s (default)
-At least one output file must be specified
-";
-        let metadata = parse_probe_stderr(stderr, OutputFormat::Mp4).expect("parsed metadata");
-        assert!((metadata.duration_secs - 83.45).abs() < 1e-6);
+    fn converts_probe_info_and_rejects_missing_video_or_duration() {
+        let valid = ProbeInfo {
+            duration_secs: Some(83.45),
+            width: Some(1920),
+            height: Some(1080),
+            rotation_degrees: 0,
+            has_video: true,
+            has_audio: true,
+            audio_sample_rate: Some(48_000),
+            audio_channels: Some(2),
+            video_fps: Some(30.0),
+            format_name: "mov,mp4,m4a,3gp,3g2,mj2".to_owned(),
+            video_codec: Some("h264".to_owned()),
+            audio_codec: Some("aac".to_owned()),
+            video_pix_fmt: Some("yuv420p".to_owned()),
+        };
+        let metadata = metadata_from_probe_info(valid.clone(), OutputFormat::Mp4)
+            .expect("valid probe metadata");
+        assert_approx(metadata.duration_secs, 83.45);
         assert_eq!(metadata.width, Some(1920));
         assert_eq!(metadata.height, Some(1080));
         assert!(metadata.has_audio);
         assert_eq!(metadata.source_format, OutputFormat::Mp4);
-    }
 
-    #[test]
-    fn parses_probe_stderr_with_displaymatrix_rotation_and_ignores_hex_tokens() {
-        let stderr = "\
-Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'phone.mov':
-  Duration: 00:00:12.50, start: 0.000000, bitrate: 15000 kb/s
-  Stream #0:0[0x1](und): Video: hevc (Main) (hvc1 / 0x31637668), yuv420p(tv, bt709), 0x0, 1920x1080, 14800 kb/s, 60 fps
-    Metadata:
-      rotate          : 90
-    Side data:
-      displaymatrix: rotation of -90.00 degrees
-  Stream #0:1[0x2](und): Video: mjpeg (attached pic), yuvj420p, 300x300
-At least one output file must be specified
-";
-        let metadata = parse_probe_stderr(stderr, OutputFormat::Mov).expect("parsed metadata");
-        assert!((metadata.duration_secs - 12.5).abs() < 1e-6);
-        assert_eq!(metadata.width, Some(1080));
-        assert_eq!(metadata.height, Some(1920));
-        assert!(!metadata.has_audio);
-        assert_eq!(metadata.source_format, OutputFormat::Mov);
-    }
+        let audio_only = ProbeInfo {
+            has_video: false,
+            width: None,
+            height: None,
+            ..valid.clone()
+        };
+        assert!(metadata_from_probe_info(audio_only, OutputFormat::Mp4).is_err());
 
-    #[test]
-    fn probe_stderr_rejects_missing_duration_or_video_stream() {
-        let corrupt = "clip.mp4: Invalid data found when processing input\n";
-        assert_eq!(
-            parse_probe_stderr(corrupt, OutputFormat::Mp4),
-            Err("clip.mp4: Invalid data found when processing input".to_owned())
-        );
-
-        let audio_only = "\
-Input #0, mp3, from 'only_audio.mp4':
-  Duration: 00:00:10.00, start: 0.000000, bitrate: 128 kb/s
-  Stream #0:0: Audio: mp3, 44100 Hz, stereo, fltp, 128 kb/s
-At least one output file must be specified
-";
-        assert!(parse_probe_stderr(audio_only, OutputFormat::Mp4).is_err());
-
-        let unknown_duration = "\
-Input #0, matroska,webm, from 'live.webm':
-  Duration: N/A, start: 0.000000, bitrate: N/A
-  Stream #0:0: Video: vp9, yuv420p, 1280x720, 30 fps
-At least one output file must be specified
-";
-        assert!(parse_probe_stderr(unknown_duration, OutputFormat::Webm).is_err());
+        let unknown_duration = ProbeInfo {
+            duration_secs: None,
+            ..valid
+        };
+        assert!(metadata_from_probe_info(unknown_duration, OutputFormat::Webm).is_err());
     }
 
     #[test]
@@ -1108,56 +788,40 @@ At least one output file must be specified
     }
 
     #[test]
-    fn builds_lossless_stream_copy_args_for_trimmed_mp4_and_mkv() {
+    fn builds_lossless_stream_copy_spec_for_trimmed_mp4_and_mkv() {
         let mp4_meta = sample_metadata(OutputFormat::Mp4, true);
         let mut settings = VideoEditSettings::for_metadata(&mp4_meta, None);
         settings.start_secs = 5.5;
         settings.end_secs = 20.0;
 
-        let args = settings.build_ffmpeg_args(&mp4_meta);
-        assert_eq!(
-            args.pre_input,
-            string_vec(&["-ss", "5.500", "-t", "14.500"])
-        );
-        assert_eq!(
-            args.post_input,
-            string_vec(&[
-                "-map",
-                "0:v:0",
-                "-map",
-                "0:a?",
-                "-c",
-                "copy",
-                "-avoid_negative_ts",
-                "make_zero",
-                "-movflags",
-                "+faststart",
-            ])
+        let VideoEditJobSpec::Remux(remux) = settings.build_job_spec(&mp4_meta) else {
+            panic!("expected RemuxSpec for trimmed mp4");
+        };
+        assert_eq!(remux.output_format_name, None);
+        assert_approx(remux.start_secs.expect("start_secs"), 5.5);
+        assert_approx(remux.duration_secs.expect("duration_secs"), 14.5);
+        assert!(remux.include_audio);
+        assert!(remux.faststart);
+        assert_approx(
+            remux.expected_duration_secs.expect("expected_duration"),
+            14.5,
         );
 
         let mkv_meta = sample_metadata(OutputFormat::Mkv, true);
         let mut mkv_settings = VideoEditSettings::for_metadata(&mkv_meta, None);
         mkv_settings.end_secs = 12.0;
 
-        let mkv_args = mkv_settings.build_ffmpeg_args(&mkv_meta);
-        assert_eq!(mkv_args.pre_input, string_vec(&["-t", "12.000"]));
-        assert_eq!(
-            mkv_args.post_input,
-            string_vec(&[
-                "-map",
-                "0:v:0",
-                "-map",
-                "0:a?",
-                "-c",
-                "copy",
-                "-avoid_negative_ts",
-                "make_zero",
-            ])
-        );
+        let VideoEditJobSpec::Remux(mkv_remux) = mkv_settings.build_job_spec(&mkv_meta) else {
+            panic!("expected RemuxSpec for trimmed mkv");
+        };
+        assert_eq!(mkv_remux.start_secs, None);
+        assert_approx(mkv_remux.duration_secs.expect("duration_secs"), 12.0);
+        assert!(mkv_remux.include_audio);
+        assert!(!mkv_remux.faststart);
     }
 
     #[test]
-    fn builds_reencode_args_for_trim_speed_and_volume() {
+    fn builds_reencode_spec_for_trim_speed_and_volume() {
         let meta = sample_metadata(OutputFormat::Mp4, true);
         let mut settings = VideoEditSettings::for_metadata(&meta, None);
         settings.start_secs = 2.0;
@@ -1166,97 +830,84 @@ At least one output file must be specified
         settings.speed = SpeedPreset::X2;
         settings.quality = QualityPreset::High;
 
-        let args = settings.build_ffmpeg_args(&meta);
+        let VideoEditJobSpec::Transcode(spec) = settings.build_job_spec(&meta) else {
+            panic!("expected TranscodeSpec for re-encoded edit");
+        };
+        assert_approx(spec.start_secs.expect("start"), 2.0);
+        assert_approx(spec.duration_secs.expect("duration"), 10.0);
+        assert_approx(spec.expected_duration_secs.expect("expected"), 5.0);
+        assert_eq!(spec.video_filtergraph.as_deref(), Some("setpts=PTS/2"));
         assert_eq!(
-            args.pre_input,
-            string_vec(&["-ss", "2.000", "-t", "10.000"])
+            spec.audio_filtergraph.as_deref(),
+            Some("volume=1.50,atempo=2")
         );
+        assert_eq!(spec.video_codec.as_deref(), Some("libx264"));
+        assert_eq!(spec.video_pix_fmt.as_deref(), Some("yuv420p"));
         assert_eq!(
-            args.post_input,
-            string_vec(&[
-                "-map",
-                "0:v:0",
-                "-map",
-                "0:a:0",
-                "-vf",
-                "setpts=PTS/2",
-                "-af",
-                "volume=1.50,atempo=2",
-                "-c:v",
-                "libx264",
-                "-preset",
-                "veryfast",
-                "-crf",
-                "18",
-                "-pix_fmt",
-                "yuv420p",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "192k",
-                "-movflags",
-                "+faststart",
-            ])
+            spec.video_opts,
+            vec![
+                KvOption::new("preset", "veryfast"),
+                KvOption::new("crf", "18"),
+            ]
         );
+        assert_eq!(spec.audio_codec.as_deref(), Some("aac"));
+        assert_eq!(spec.audio_bitrate, Some(192_000));
+        assert!(!spec.audio_optional);
+        assert_eq!(
+            spec.muxer_opts,
+            vec![KvOption::new("movflags", "+faststart")]
+        );
+        assert!(spec.track_progress);
     }
 
     #[test]
-    fn builds_muted_zero_volume_and_no_audio_args_without_audio_filters() {
+    fn builds_muted_zero_volume_and_no_audio_specs_without_audio_filters() {
         let meta_with_audio = sample_metadata(OutputFormat::Mp4, true);
         let mut muted = VideoEditSettings::for_metadata(&meta_with_audio, None);
         muted.muted = true;
         muted.speed = SpeedPreset::X05;
 
-        let muted_args = muted.build_ffmpeg_args(&meta_with_audio);
-        assert!(muted_args.pre_input.is_empty());
+        let VideoEditJobSpec::Transcode(muted_spec) = muted.build_job_spec(&meta_with_audio) else {
+            panic!("expected TranscodeSpec for muted edit");
+        };
+        assert_eq!(muted_spec.start_secs, None);
+        assert_eq!(muted_spec.duration_secs, None);
         assert_eq!(
-            muted_args.post_input,
-            string_vec(&[
-                "-map",
-                "0:v:0",
-                "-vf",
-                "setpts=PTS/0.5",
-                "-c:v",
-                "libx264",
-                "-preset",
-                "veryfast",
-                "-crf",
-                "23",
-                "-pix_fmt",
-                "yuv420p",
-                "-an",
-                "-movflags",
-                "+faststart",
-            ])
+            muted_spec.video_filtergraph.as_deref(),
+            Some("setpts=PTS/0.5")
+        );
+        assert_eq!(muted_spec.audio_codec, None);
+        assert_eq!(muted_spec.audio_filtergraph, None);
+        assert_eq!(muted_spec.audio_bitrate, None);
+        assert_eq!(
+            muted_spec.muxer_opts,
+            vec![KvOption::new("movflags", "+faststart")]
         );
 
         let mut zero_vol = VideoEditSettings::for_metadata(&meta_with_audio, None);
         zero_vol.volume_percent = 0;
-        let zero_vol_args = zero_vol.build_ffmpeg_args(&meta_with_audio);
-        assert!(zero_vol_args.post_input.iter().any(|arg| arg == "-an"));
-        assert!(!zero_vol_args.post_input.iter().any(|arg| arg == "-af"));
-        assert!(!zero_vol_args.post_input.iter().any(|arg| arg == "-c:a"));
+        let VideoEditJobSpec::Transcode(zero_vol_spec) = zero_vol.build_job_spec(&meta_with_audio)
+        else {
+            panic!("expected TranscodeSpec for zero-volume edit");
+        };
+        assert_eq!(zero_vol_spec.audio_codec, None);
+        assert_eq!(zero_vol_spec.audio_filtergraph, None);
 
         let silent_meta = sample_metadata(OutputFormat::Webm, false);
         let mut silent_edit = VideoEditSettings::for_metadata(&silent_meta, None);
         silent_edit.speed = SpeedPreset::X15;
-        let silent_args = silent_edit.build_ffmpeg_args(&silent_meta);
+        let VideoEditJobSpec::Transcode(silent_spec) = silent_edit.build_job_spec(&silent_meta)
+        else {
+            panic!("expected TranscodeSpec for silent webm edit");
+        };
         assert_eq!(
-            silent_args.post_input,
-            string_vec(&[
-                "-map",
-                "0:v:0",
-                "-vf",
-                "setpts=PTS/1.5",
-                "-c:v",
-                "libvpx-vp9",
-                "-crf",
-                "32",
-                "-b:v",
-                "0",
-                "-an",
-            ])
+            silent_spec.video_filtergraph.as_deref(),
+            Some("setpts=PTS/1.5")
         );
+        assert_eq!(silent_spec.video_codec.as_deref(), Some("libvpx-vp9"));
+        assert_eq!(silent_spec.video_bitrate, Some(0));
+        assert_eq!(silent_spec.video_opts, vec![KvOption::new("crf", "32")]);
+        assert_eq!(silent_spec.audio_codec, None);
     }
 
     #[test]
@@ -1269,15 +920,14 @@ At least one output file must be specified
         settings.crop = CropRatio::Ratio9x16;
         settings.speed = SpeedPreset::X125;
 
-        let args = settings.build_ffmpeg_args(&meta);
-        let vf_index = args
-            .post_input
-            .iter()
-            .position(|arg| arg == "-vf")
-            .expect("-vf present");
+        let VideoEditJobSpec::Transcode(spec) = settings.build_job_spec(&meta) else {
+            panic!("expected TranscodeSpec");
+        };
         assert_eq!(
-            args.post_input[vf_index + 1],
-            "transpose=1,hflip,vflip,crop='if(gt(iw/ih,9/16),ih*9/16,iw)':'if(gt(iw/ih,9/16),ih,iw*16/9)':'(iw-ow)/2':'(ih-oh)/2',scale='trunc(iw/2)*2':'trunc(ih/2)*2',setpts=PTS/1.25"
+            spec.video_filtergraph.as_deref(),
+            Some(
+                "transpose=1,hflip,vflip,crop='if(gt(iw/ih,9/16),ih*9/16,iw)':'if(gt(iw/ih,9/16),ih,iw*16/9)':'(iw-ow)/2':'(ih-oh)/2',scale='trunc(iw/2)*2':'trunc(ih/2)*2',setpts=PTS/1.25"
+            )
         );
 
         let crop_cases = [
@@ -1302,13 +952,10 @@ At least one output file must be specified
             let mut case_settings = VideoEditSettings::for_metadata(&meta, None);
             case_settings.rotation = rotation;
             case_settings.crop = crop;
-            let case_args = case_settings.build_ffmpeg_args(&meta);
-            let idx = case_args
-                .post_input
-                .iter()
-                .position(|arg| arg == "-vf")
-                .expect("-vf present");
-            assert_eq!(case_args.post_input[idx + 1], expected_vf);
+            let VideoEditJobSpec::Transcode(case_spec) = case_settings.build_job_spec(&meta) else {
+                panic!("expected TranscodeSpec");
+            };
+            assert_eq!(case_spec.video_filtergraph.as_deref(), Some(expected_vf));
         }
     }
 
@@ -1324,29 +971,23 @@ At least one output file must be specified
         let mut settings = VideoEditSettings::for_metadata(&odd_meta, None);
         settings.muted = true;
 
-        let args = settings.build_ffmpeg_args(&odd_meta);
-        let vf_index = args
-            .post_input
-            .iter()
-            .position(|arg| arg == "-vf")
-            .expect("-vf present for odd source dimensions");
+        let VideoEditJobSpec::Transcode(spec) = settings.build_job_spec(&odd_meta) else {
+            panic!("expected TranscodeSpec");
+        };
         assert_eq!(
-            args.post_input[vf_index + 1],
-            "scale='trunc(iw/2)*2':'trunc(ih/2)*2'"
+            spec.video_filtergraph.as_deref(),
+            Some("scale='trunc(iw/2)*2':'trunc(ih/2)*2'")
         );
-        assert!(args.post_input.iter().any(|arg| arg == "-an"));
+        assert_eq!(spec.audio_codec, None);
     }
 
     #[test]
-    fn thumbnail_seek_clamping_and_retry_strategy_handle_boundaries() {
+    fn thumbnail_seek_clamping_handles_boundaries() {
         assert_approx(clamp_thumbnail_seek(0.0, 10.0), 0.0);
         assert_approx(clamp_thumbnail_seek(10.0, 10.0), 9.9);
         assert_approx(clamp_thumbnail_seek(-2.0, 10.0), 0.0);
         assert_approx(clamp_thumbnail_seek(0.05, 0.05), 0.0);
-
-        assert_eq!(thumbnail_retry_seek_args(10.0, 10.0), ["-sseof", "-0.15"]);
-        assert_eq!(thumbnail_retry_seek_args(9.6, 10.0), ["-sseof", "-0.15"]);
-        assert_eq!(thumbnail_retry_seek_args(5.0, 10.0), ["-ss", "0.0"]);
-        assert_eq!(thumbnail_retry_seek_args(0.0, 0.3), ["-ss", "0.0"]);
+        assert_approx(clamp_thumbnail_seek(f64::NAN, 10.0), 0.0);
+        assert_approx(clamp_thumbnail_seek(5.0, f64::NAN), 0.0);
     }
 }

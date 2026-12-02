@@ -1,8 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod conversion;
-mod embedded;
 mod formats;
+mod media_ffi;
 mod notify;
 mod platform;
 mod ui;

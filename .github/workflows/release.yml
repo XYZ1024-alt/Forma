@@ -37,31 +37,27 @@ jobs:
           $version = (Select-String -LiteralPath 'Cargo.toml' -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
           "FORMA_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
 
-      - name: Download pinned FFmpeg 9.0 essentials build
+      - name: Fetch pinned FFmpeg 7.1.5 static library bundle
         shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          # Immutable GitHub release asset; hash verified so a replaced or
-          # tampered file fails the build instead of shipping silently.
-          Invoke-WebRequest -Uri 'https://github.com/GyanD/codexffmpeg/releases/download/9.0/ffmpeg-9.0-essentials_build.zip' -OutFile 'ffmpeg-9.0-essentials_build.zip'
-          Expand-Archive -LiteralPath 'ffmpeg-9.0-essentials_build.zip' -DestinationPath 'ffmpeg-essentials'
-          $ffmpeg = Get-ChildItem -Path 'ffmpeg-essentials' -Recurse -Filter 'ffmpeg.exe' | Select-Object -First 1
-          $actual = (Get-FileHash -LiteralPath $ffmpeg.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-          $expected = '227af0691433b703ffc5725e47f7d06eefc34b4a72e7870e73d30e2cda483ecf'
-          if ($actual -ne $expected) {
-            throw "FFmpeg 9.0 hash mismatch: expected $expected, got $actual"
-          }
-          New-Item -ItemType Directory -Path 'dist\ffmpeg' -Force | Out-Null
-          Copy-Item -LiteralPath $ffmpeg.FullName -Destination 'dist\ffmpeg\ffmpeg.exe'
+          ./scripts/fetch-ffmpeg-libs.ps1 `
+            -Version '7.1.5' `
+            -Tag 'ffmpeg-libs-7.1.5' `
+            -Repository "${{ github.repository }}" `
+            -Target 'x86_64-pc-windows-msvc' `
+            -Sha256 'f1c5e65d59560cfdec4e1f2e6bbb505a36a0e05ac05e819b6f99d6fe3c76c776'
 
       - name: Test
         shell: pwsh
         env:
-          FORMA_FFMPEG_PATH: dist\ffmpeg\ffmpeg.exe
+          FORMA_FFMPEG_LIB_DIR: .cache\ffmpeg-libs\x86_64-pc-windows-msvc
         run: cargo test --bin forma
 
       - name: Package portable zip and checksum
         shell: pwsh
-        run: ./scripts/package-windows.ps1 -FfmpegPath 'dist\ffmpeg\ffmpeg.exe' -FfmpegNoticePath 'licenses\FFmpeg-LICENSE.txt'
+        run: ./scripts/package-windows.ps1 -FfmpegLibDir '.cache\ffmpeg-libs\x86_64-pc-windows-msvc'
 
       - name: Publish draft release
         uses: softprops/action-gh-release@v2
@@ -73,9 +69,11 @@ jobs:
             Portable Windows build of Forma v${{ env.FORMA_VERSION }}.
 
             - Windows 10/11 x64
-            - Single Forma.exe, no installation required
-            - FFmpeg (GPL, gyan.dev essentials build) is embedded and extracted
-              to `%LOCALAPPDATA%\Forma\bin` on first use
+            - Single statically-linked `Forma.exe`, no installation required
+            - Trimmed FFmpeg 7.1.5 LTS libraries are statically linked directly into `Forma.exe`
+              (no runtime extraction to `%LOCALAPPDATA%` and no external `ffmpeg.exe` process)
+            - Combined binary is distributed under GPLv2+ (includes `libx264` and GPL FFmpeg
+              components); full license texts are bundled under `licenses/`
             - Review the draft, then click "Publish release"
           files: |
             dist/Forma-windows-x86_64-v${{ env.FORMA_VERSION }}.zip

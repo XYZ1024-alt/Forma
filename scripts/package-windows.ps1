@@ -1,9 +1,5 @@
 param(
-    [Parameter(Mandatory = $true)]
-    [string]$FfmpegPath,
-
-    [Parameter(Mandatory = $true)]
-    [string]$FfmpegNoticePath
+    [string]$FfmpegLibDir = ""
 )
 
 Set-StrictMode -Version Latest
@@ -11,39 +7,6 @@ $ErrorActionPreference = "Stop"
 
 $Target = "x86_64-pc-windows-msvc"
 $PackageName = "Forma-windows-x86_64"
-$RequiredEncoders = @(
-    "mjpeg",
-    "png",
-    "libwebp",
-    "bmp",
-    "tiff",
-    "gif",
-    "libx264",
-    "aac",
-    "libvpx-vp9",
-    "libopus",
-    "mpeg4",
-    "libmp3lame",
-    "pcm_s16le",
-    "flac",
-    "libvorbis"
-)
-
-function Resolve-InputFile {
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$Path,
-
-        [Parameter(Mandatory = $true)]
-        [string]$Description
-    )
-
-    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
-        throw "$Description does not exist: $Path"
-    }
-
-    return (Resolve-Path -LiteralPath $Path).Path
-}
 
 function Assert-CommandSucceeded {
     param(
@@ -59,47 +22,103 @@ function Assert-CommandSucceeded {
     }
 }
 
-function Assert-Ffmpeg {
+function Resolve-FfmpegBundle {
     param(
         [Parameter(Mandatory = $true)]
-        [string]$Executable
+        [string]$BundlePath,
+
+        [Parameter(Mandatory = $true)]
+        [string]$ExpectedTarget
     )
 
-    $null = & $Executable -version 2>&1
-    Assert-CommandSucceeded -ExitCode $LASTEXITCODE -Description "FFmpeg version check"
+    if (-not (Test-Path -LiteralPath $BundlePath -PathType Container)) {
+        throw "FFmpeg static library bundle directory does not exist: $BundlePath. Run './scripts/fetch-ffmpeg-libs.ps1' or pass -FfmpegLibDir <path>."
+    }
 
-    $encoderOutput = & $Executable -hide_banner -encoders 2>&1
-    Assert-CommandSucceeded -ExitCode $LASTEXITCODE -Description "FFmpeg encoder check"
+    $resolvedRoot = (Resolve-Path -LiteralPath $BundlePath).Path
+    $includeDir = Join-Path $resolvedRoot "include"
+    $libDir = Join-Path $resolvedRoot "lib"
+    $licensesDir = Join-Path $resolvedRoot "licenses"
+    $manifestPath = Join-Path $resolvedRoot "manifest.json"
 
-    $availableEncoders = [System.Collections.Generic.HashSet[string]]::new(
-        [System.StringComparer]::Ordinal
-    )
-
-    foreach ($line in $encoderOutput) {
-        $text = $line.ToString()
-        if ($text -match "^\s*[VAS][F.][S.][X.][B.][D.]\s+(?<Encoder>\S+)(?:\s|$)") {
-            $null = $availableEncoders.Add($Matches.Encoder)
+    foreach ($dir in @($includeDir, $libDir, $licensesDir)) {
+        if (-not (Test-Path -LiteralPath $dir -PathType Container)) {
+            throw "FFmpeg static bundle is missing required directory: $dir"
         }
     }
 
-    $missingEncoders = @(
-        foreach ($encoder in $RequiredEncoders) {
-            if (-not $availableEncoders.Contains($encoder)) {
-                $encoder
-            }
-        }
-    )
+    if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
+        throw "FFmpeg static bundle is missing manifest.json: $manifestPath"
+    }
 
-    if ($missingEncoders.Count -gt 0) {
-        throw "FFmpeg is missing required encoders: $($missingEncoders -join ', ')"
+    $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+    if ($null -eq $manifest) {
+        throw "Failed to parse manifest.json: $manifestPath"
+    }
+
+    foreach ($prop in @("ffmpeg_version", "target", "crt", "link_libs", "system_libs")) {
+        if (-not ($manifest.PSObject.Properties.Name -contains $prop)) {
+            throw "manifest.json is missing required field '$prop': $manifestPath"
+        }
+    }
+
+    if ($manifest.target -ne $ExpectedTarget) {
+        throw "FFmpeg bundle target mismatch: expected '$ExpectedTarget', got '$($manifest.target)'"
+    }
+
+    if ($manifest.crt -ne "/MD") {
+        throw "FFmpeg bundle CRT mismatch: expected '/MD', got '$($manifest.crt)'"
+    }
+
+    $requiredHeaders = @(
+        "libavfilter\avfilter.h",
+        "libavformat\avformat.h",
+        "libavcodec\avcodec.h",
+        "libswscale\swscale.h",
+        "libswresample\swresample.h",
+        "libavutil\avutil.h"
+    )
+    foreach ($relHeader in $requiredHeaders) {
+        $headerPath = Join-Path $includeDir $relHeader
+        if (-not (Test-Path -LiteralPath $headerPath -PathType Leaf)) {
+            throw "FFmpeg bundle is missing required header: $headerPath"
+        }
+    }
+
+    $linkLibs = @($manifest.link_libs)
+    if ($linkLibs.Count -eq 0) {
+        throw "manifest.json declares an empty link_libs array: $manifestPath"
+    }
+
+    foreach ($libName in $linkLibs) {
+        $libPath = Join-Path $libDir "$libName.lib"
+        if (-not (Test-Path -LiteralPath $libPath -PathType Leaf)) {
+            throw "FFmpeg bundle is missing required static library: $libPath"
+        }
+        if ((Get-Item -LiteralPath $libPath).Length -eq 0) {
+            throw "FFmpeg bundle contains an empty static library: $libPath"
+        }
+    }
+
+    $licenseFiles = @(Get-ChildItem -LiteralPath $licensesDir -File)
+    if ($licenseFiles.Count -eq 0) {
+        throw "FFmpeg bundle licenses/ directory contains no files: $licensesDir"
+    }
+
+    return [PSCustomObject]@{
+        Root         = $resolvedRoot
+        LicensesDir  = $licensesDir
+        LicenseFiles = $licenseFiles
+        Manifest     = $manifest
     }
 }
 
 $RepositoryRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-$ResolvedFfmpegPath = Resolve-InputFile -Path $FfmpegPath -Description "FFmpeg executable"
-$ResolvedFfmpegNoticePath = Resolve-InputFile `
-    -Path $FfmpegNoticePath `
-    -Description "FFmpeg license/notice"
+if ([string]::IsNullOrWhiteSpace($FfmpegLibDir)) {
+    $FfmpegLibDir = Join-Path $RepositoryRoot ".cache\ffmpeg-libs\$Target"
+}
+
+$Bundle = Resolve-FfmpegBundle -BundlePath $FfmpegLibDir -ExpectedTarget $Target
 
 $installedTargets = @(& rustup target list --installed 2>&1)
 Assert-CommandSucceeded -ExitCode $LASTEXITCODE -Description "Rust target query"
@@ -107,15 +126,20 @@ if ($installedTargets -cnotcontains $Target) {
     throw "Rust target '$Target' is not installed. Run 'rustup target add $Target'."
 }
 
-Assert-Ffmpeg -Executable $ResolvedFfmpegPath
-
+$PreviousFfmpegLibDir = $env:FORMA_FFMPEG_LIB_DIR
 Push-Location $RepositoryRoot
 try {
-    $env:FORMA_FFMPEG_PATH = $ResolvedFfmpegPath
+    $env:FORMA_FFMPEG_LIB_DIR = $Bundle.Root
     & cargo build --release --target $Target --bin forma
     Assert-CommandSucceeded -ExitCode $LASTEXITCODE -Description "Forma release build"
 }
 finally {
+    if ($null -eq $PreviousFfmpegLibDir) {
+        Remove-Item Env:FORMA_FFMPEG_LIB_DIR -ErrorAction SilentlyContinue
+    }
+    else {
+        $env:FORMA_FFMPEG_LIB_DIR = $PreviousFfmpegLibDir
+    }
     Pop-Location
 }
 
@@ -124,10 +148,9 @@ if (-not (Test-Path -LiteralPath $BuiltExecutable -PathType Leaf)) {
     throw "Release build did not produce the expected executable: $BuiltExecutable"
 }
 
-$EmbeddedFfmpegSize = (Get-Item -LiteralPath $ResolvedFfmpegPath).Length
 $BuiltExecutableSize = (Get-Item -LiteralPath $BuiltExecutable).Length
-if ($BuiltExecutableSize -le $EmbeddedFfmpegSize) {
-    throw "Release build does not embed the FFmpeg binary (Forma.exe is $BuiltExecutableSize bytes, expected more than $EmbeddedFfmpegSize). Was FORMA_FFMPEG_PATH set for the build?"
+if ($BuiltExecutableSize -eq 0) {
+    throw "Release build produced an empty executable: $BuiltExecutable"
 }
 
 $PackageDirectory = Join-Path $RepositoryRoot "dist\$PackageName"
@@ -138,14 +161,22 @@ if (Test-Path -LiteralPath $PackageDirectory) {
 
 $null = New-Item -ItemType Directory -Path $PackageLicenseDirectory -Force
 Copy-Item -LiteralPath $BuiltExecutable -Destination (Join-Path $PackageDirectory "Forma.exe")
-Copy-Item `
-    -LiteralPath $ResolvedFfmpegNoticePath `
-    -Destination (Join-Path $PackageLicenseDirectory "FFmpeg-LICENSE.txt")
 
-$ExpectedFiles = @(
-    (Join-Path $PackageDirectory "Forma.exe"),
-    (Join-Path $PackageLicenseDirectory "FFmpeg-LICENSE.txt")
-)
+$ExpectedFiles = [System.Collections.Generic.List[string]]::new()
+$ExpectedFiles.Add((Join-Path $PackageDirectory "Forma.exe"))
+
+$RepoLicensePath = Join-Path $RepositoryRoot "LICENSE"
+if (Test-Path -LiteralPath $RepoLicensePath -PathType Leaf) {
+    $FormaLicenseDst = Join-Path $PackageLicenseDirectory "Forma-LICENSE.txt"
+    Copy-Item -LiteralPath $RepoLicensePath -Destination $FormaLicenseDst
+    $ExpectedFiles.Add($FormaLicenseDst)
+}
+
+foreach ($licenseFile in $Bundle.LicenseFiles) {
+    $dst = Join-Path $PackageLicenseDirectory $licenseFile.Name
+    Copy-Item -LiteralPath $licenseFile.FullName -Destination $dst
+    $ExpectedFiles.Add($dst)
+}
 
 foreach ($file in $ExpectedFiles) {
     if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
@@ -189,6 +220,13 @@ $ZipFileName = [System.IO.Path]::GetFileName($ZipPath)
 $ChecksumPath = "$ZipPath.sha256"
 Set-Content -LiteralPath $ChecksumPath -Value "$ZipHash  $ZipFileName" -Encoding Ascii
 
+$ExeSizeMiB = [Math]::Round($BuiltExecutableSize / 1MB, 2)
+$ZipSize = (Get-Item -LiteralPath $ZipPath).Length
+$ZipSizeMiB = [Math]::Round($ZipSize / 1MB, 2)
+
+Write-Host "FFmpeg static bundle:     $($Bundle.Root) (FFmpeg $($Bundle.Manifest.ffmpeg_version))"
+Write-Host "Statically-linked binary: $BuiltExecutable ($BuiltExecutableSize bytes / $ExeSizeMiB MiB)"
+Write-Host "Packaged licenses:        $($Bundle.LicenseFiles.Count) FFmpeg/third-party files"
 Write-Host "Created portable package: $PackageDirectory"
-Write-Host "Created release archive:  $ZipPath"
+Write-Host "Created release archive:  $ZipPath ($ZipSize bytes / $ZipSizeMiB MiB)"
 Write-Host "SHA-256:                  $ZipHash"

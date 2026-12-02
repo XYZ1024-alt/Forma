@@ -529,59 +529,36 @@ impl FormaApp {
     fn drain_probe_events(&mut self, _cx: &mut Context<Self>) {
         let events: Vec<_> = self.probe_rx.try_iter().collect();
         for event in events {
-            match event {
-                ProbeEvent::Finished { request_id, result } => {
-                    if request_id != self.probe_request_id {
-                        continue;
-                    }
-                    self.edit_probing = false;
-                    match result {
-                        Ok(meta) => {
-                            let settings = VideoEditSettings::for_metadata(
-                                &meta,
-                                self.options.output_dir.clone(),
-                            );
-                            let start_secs = settings.start_secs;
-                            let end_secs = settings.end_secs;
-                            let duration_secs = meta.duration_secs;
-                            self.edit_start_text = format_timestamp(start_secs);
-                            self.edit_end_text = format_timestamp(end_secs);
-                            self.edit_metadata = Some(meta);
-                            self.edit_settings = Some(settings);
-                            self.dispatch_thumbnail_extract(
-                                ThumbnailSlot::Start,
-                                start_secs,
-                                duration_secs,
-                            );
-                            self.dispatch_thumbnail_extract(
-                                ThumbnailSlot::End,
-                                end_secs,
-                                duration_secs,
-                            );
-                        }
-                        Err(error) => {
-                            self.clear_edit_video_state();
-                            if self.active_tab == ActiveTab::VideoEdit
-                                && !matches!(self.state, AppState::Running(_))
-                            {
-                                self.state = AppState::Error(AppError::Conversion(
-                                    ConversionFailure::Other(error),
-                                ));
-                            }
-                        }
-                    }
+            let ProbeEvent::Finished { request_id, result } = event;
+            if request_id != self.probe_request_id {
+                continue;
+            }
+            self.edit_probing = false;
+            match result {
+                Ok(meta) => {
+                    let settings =
+                        VideoEditSettings::for_metadata(&meta, self.options.output_dir.clone());
+                    let start_secs = settings.start_secs;
+                    let end_secs = settings.end_secs;
+                    let duration_secs = meta.duration_secs;
+                    self.edit_start_text = format_timestamp(start_secs);
+                    self.edit_end_text = format_timestamp(end_secs);
+                    self.edit_metadata = Some(meta);
+                    self.edit_settings = Some(settings);
+                    self.dispatch_thumbnail_extract(
+                        ThumbnailSlot::Start,
+                        start_secs,
+                        duration_secs,
+                    );
+                    self.dispatch_thumbnail_extract(ThumbnailSlot::End, end_secs, duration_secs);
                 }
-                ProbeEvent::FfmpegNotFound { request_id } => {
-                    if request_id != self.probe_request_id {
-                        continue;
-                    }
+                Err(error) => {
                     self.clear_edit_video_state();
                     if self.active_tab == ActiveTab::VideoEdit
                         && !matches!(self.state, AppState::Running(_))
                     {
-                        self.state = AppState::Error(AppError::Conversion(
-                            ConversionFailure::FfmpegNotFound,
-                        ));
+                        self.state =
+                            AppState::Error(AppError::Conversion(ConversionFailure::Other(error)));
                     }
                 }
             }
@@ -2552,17 +2529,6 @@ mod tests {
             AppState::Error(AppError::Conversion(ConversionFailure::Other(
                 "boom".to_owned()
             )))
-        );
-
-        let ffmpeg_missing = BatchSummary {
-            total: 3,
-            succeeded: Vec::new(),
-            failed: vec![(PathBuf::from("a.mp4"), ConversionFailure::FfmpegNotFound)],
-            cancelled: false,
-        };
-        assert_eq!(
-            resolve_completed_state(JobKind::VideoEdit, ffmpeg_missing),
-            AppState::Error(AppError::Conversion(ConversionFailure::FfmpegNotFound))
         );
 
         let partial = BatchSummary {

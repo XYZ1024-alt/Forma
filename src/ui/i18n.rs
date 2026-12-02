@@ -132,7 +132,6 @@ pub struct Strings {
     pub mixed_media_types: &'static str,
     pub single_video_only: &'static str,
     pub video_only: &'static str,
-    pub ffmpeg_not_found: &'static str,
 }
 
 const ZH_CN: Strings = Strings {
@@ -240,7 +239,6 @@ const ZH_CN: Strings = Strings {
     mixed_media_types: "不能混合不同类型的媒体文件",
     single_video_only: "视频剪辑一次仅支持一个视频",
     video_only: "仅支持视频文件（MP4 / MKV / WEBM / MOV / AVI）",
-    ffmpeg_not_found: "Forma 旁或系统 PATH 中未找到 FFmpeg",
 };
 
 const EN: Strings = Strings {
@@ -348,7 +346,6 @@ const EN: Strings = Strings {
     mixed_media_types: "Cannot mix different media types",
     single_video_only: "Select one video at a time",
     video_only: "Only video files are supported (MP4, MKV, WEBM, MOV, AVI)",
-    ffmpeg_not_found: "FFmpeg not found next to Forma or on PATH",
 };
 
 pub fn strings_for(language: Language) -> Strings {
