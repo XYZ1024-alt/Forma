@@ -306,8 +306,8 @@ pub(super) fn render_completed_view(
         .child(
             widgets::secondary_button("completed-close", strings.close, true, theme)
                 .justify_center()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.hide_window(cx);
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.close_or_hide_window(window, cx);
                 })),
         );
 

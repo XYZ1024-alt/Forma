@@ -1354,11 +1354,23 @@ mod tests {
 
     #[test]
     fn display_names_handle_nested_and_root_paths() {
-        assert_eq!(
-            display_file_name(Path::new(r"C:\Videos\clip_demo.mp4")),
-            "clip_demo.mp4"
-        );
-        assert_eq!(display_dir_name(Path::new(r"C:\Videos\Exports")), "Exports");
-        assert_eq!(display_dir_name(Path::new(r"D:\")), r"D:\");
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                display_file_name(Path::new(r"C:\Videos\clip_demo.mp4")),
+                "clip_demo.mp4"
+            );
+            assert_eq!(display_dir_name(Path::new(r"C:\Videos\Exports")), "Exports");
+            assert_eq!(display_dir_name(Path::new(r"D:\")), r"D:\");
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                display_file_name(Path::new("/videos/clip_demo.mp4")),
+                "clip_demo.mp4"
+            );
+            assert_eq!(display_dir_name(Path::new("/videos/Exports")), "Exports");
+            assert_eq!(display_dir_name(Path::new("/")), "/");
+        }
     }
 }

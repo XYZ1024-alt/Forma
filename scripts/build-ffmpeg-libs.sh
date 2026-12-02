@@ -626,7 +626,13 @@ setup_unix_env() {
   if [[ "$TARGET_ARCH" == "x86_64" ]]; then
     require_tool nasm
   fi
-  export PKG_CONFIG_PATH="${PREFIX}/lib/pkgconfig${PKG_CONFIG_PATH:+:${PKG_CONFIG_PATH}}"
+  if [[ "$TARGET_KIND" == "macos" ]]; then
+    export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-11.0}"
+    log "macOS deployment target: ${MACOSX_DEPLOYMENT_TARGET}"
+  fi
+  # Keep pkg-config strictly hermetic so Homebrew / system libraries never leak in.
+  export PKG_CONFIG_LIBDIR="${PREFIX}/lib/pkgconfig"
+  export PKG_CONFIG_PATH="${PREFIX}/lib/pkgconfig"
   PKG_CONFIG_WRAPPER="$(command -v pkg-config)"
 }
 
@@ -767,6 +773,16 @@ run_cmake_build() {
     common_args+=(
       -DCMAKE_POSITION_INDEPENDENT_CODE=ON
     )
+    if [[ "$TARGET_KIND" == "macos" ]]; then
+      local osx_arch="arm64"
+      if [[ "$TARGET_ARCH" == "x86_64" ]]; then
+        osx_arch="x86_64"
+      fi
+      common_args+=(
+        -DCMAKE_OSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET}"
+        -DCMAKE_OSX_ARCHITECTURES="${osx_arch}"
+      )
+    fi
     cmake "${common_args[@]}" "$@"
     cmake --build "$build_arg" --parallel "$JOBS"
     cmake --install "$build_arg"
@@ -816,8 +832,19 @@ Libs: -L\${libdir} -lz
 Cflags: -I\${includedir}
 EOF
   else
-    if [[ ! -f "${PREFIX}/lib/libzlib.a" && -f "${PREFIX}/lib/libz.a" ]]; then
-      cp -f "${PREFIX}/lib/libz.a" "${PREFIX}/lib/libzlib.a"
+    local found_lib=""
+    for candidate in "${PREFIX}/lib/libz.a" "${PREFIX}/lib/libzs.a" "${PREFIX}/lib/libzlibstatic.a" "${PREFIX}/lib/libzlib.a"; do
+      if [[ -f "$candidate" ]]; then
+        found_lib="$candidate"
+        break
+      fi
+    done
+    [[ -n "$found_lib" ]] || die "Could not locate built static zlib library under ${PREFIX}/lib"
+    if [[ ! -f "${PREFIX}/lib/libz.a" ]]; then
+      cp -f "$found_lib" "${PREFIX}/lib/libz.a"
+    fi
+    if [[ ! -f "${PREFIX}/lib/libzlib.a" ]]; then
+      cp -f "$found_lib" "${PREFIX}/lib/libzlib.a"
     fi
     sanitize_pc_file "${PREFIX}/lib/pkgconfig/zlib.pc"
   fi
@@ -863,6 +890,11 @@ build_vorbis() {
 
   run_cmake_build "$src" "$bld"
 
+  local vorbis_libs_private=""
+  if [[ "$TARGET_KIND" != "windows-msvc" ]]; then
+    vorbis_libs_private="Libs.private: -lm"
+  fi
+
   # Ensure clean static .pc files exist even if a CMake build skips them.
   cat >"${PREFIX}/lib/pkgconfig/vorbis.pc" <<EOF
 prefix=${PREFIX_NATIVE}
@@ -875,6 +907,7 @@ Description: vorbis is the primary Ogg Vorbis library
 Version: ${VORBIS_VERSION}
 Requires.private: ogg
 Libs: -L\${libdir} -lvorbis
+${vorbis_libs_private}
 Cflags: -I\${includedir}
 EOF
   cat >"${PREFIX}/lib/pkgconfig/vorbisenc.pc" <<EOF
@@ -888,6 +921,7 @@ Description: vorbisenc is a library that provides a convenient API for setting u
 Version: ${VORBIS_VERSION}
 Requires.private: vorbis
 Libs: -L\${libdir} -lvorbisenc
+${vorbis_libs_private}
 Cflags: -I\${includedir}
 EOF
 }
@@ -947,26 +981,53 @@ build_lame() {
   log "=== Building lame ${LAME_VERSION} ==="
   fetch_source "lame-${LAME_VERSION}" "$src" "${LAME_URLS[@]}"
 
-  if [[ "$TARGET_KIND" == "windows-msvc" ]]; then
-    # LAME 3.100's legacy Makefile.MSVC targets VC6/VC9 and is fragile on modern
-    # VS2022+ x64. Compile the 20 libmp3lame encoder C sources directly via a
-    # self-contained CMakeLists.txt with MSVC /MD + SSE2 intrinsics (no mpglib
-    # decoder since FFmpeg uses its native mp3/mp3float decoders).
-    rm -rf "$bld"
-    mkdir -p "$bld"
+  # LAME 3.100 (2017) ships an obsolete Makefile.MSVC and autotools config.guess
+  # that fails on Apple Silicon (arm64-apple-darwin). Compile the libmp3lame
+  # encoder C sources directly via a self-contained CMakeLists.txt across all
+  # platforms (no mpglib decoder since FFmpeg uses native mp3/mp3float decoders).
+  rm -rf "$bld"
+  mkdir -p "$bld"
 
-    cat >"${bld}/config.h" <<'EOF'
+  local sizeof_long="8"
+  local sizeof_long_double="8"
+  local unix_headers=""
+  local xmm_source=""
+  local platform_defs=""
+
+  if [[ "$TARGET_KIND" == "windows-msvc" ]]; then
+    sizeof_long="4"
+    sizeof_long_double="8"
+    platform_defs="WIN32 _WINDOWS _CRT_SECURE_NO_WARNINGS _CRT_SECURE_NO_DEPRECATE _CRT_NONSTDC_NO_DEPRECATE"
+  else
+    sizeof_long="8"
+    if [[ "$TARGET_ARCH" == "x86_64" ]]; then
+      sizeof_long_double="16"
+    else
+      sizeof_long_double="8"
+    fi
+    unix_headers=$'#define HAVE_UNISTD_H 1\n#define HAVE_INTTYPES_H 1\n#define HAVE_SYS_TYPES_H 1\n#define HAVE_STDLIB_H 1\n#define HAVE_STRING_H 1'
+  fi
+
+  local lame_src_native lame_bld_native
+  lame_src_native="$(to_native_path "$src")"
+  lame_bld_native="$(to_native_path "$bld")"
+
+  if [[ "$TARGET_ARCH" == "x86_64" ]]; then
+    xmm_source="\"${lame_src_native}/libmp3lame/vector/xmm_quantize_sub.c\""
+  fi
+
+  cat >"${bld}/config.h" <<EOF
 #ifndef LAME_CONFIG_H
 #define LAME_CONFIG_H
 
 #define SIZEOF_DOUBLE 8
 #define SIZEOF_FLOAT 4
 #define SIZEOF_INT 4
-#define SIZEOF_LONG 4
-#define SIZEOF_LONG_DOUBLE 8
+#define SIZEOF_LONG ${sizeof_long}
+#define SIZEOF_LONG_DOUBLE ${sizeof_long_double}
 #define SIZEOF_SHORT 2
 #define SIZEOF_UNSIGNED_INT 4
-#define SIZEOF_UNSIGNED_LONG 4
+#define SIZEOF_UNSIGNED_LONG ${sizeof_long}
 #define SIZEOF_UNSIGNED_SHORT 2
 
 #define STDC_HEADERS 1
@@ -976,6 +1037,7 @@ build_lame() {
 #define HAVE_LIMITS_H 1
 #define HAVE_STRCHR 1
 #define HAVE_MEMCPY 1
+${unix_headers}
 
 #define PACKAGE "lame"
 #define PROTOTYPES 1
@@ -994,19 +1056,14 @@ typedef long double ieee854_float80_t;
 typedef double ieee754_float64_t;
 typedef float ieee754_float32_t;
 
-#ifdef _M_X64
+#if defined(_M_X64) || defined(__x86_64__)
 #define HAVE_XMMINTRIN_H 1
 #endif
 
 #endif /* LAME_CONFIG_H */
 EOF
 
-    local lame_src_native
-    lame_src_native="$(to_native_path "$src")"
-    local lame_bld_native
-    lame_bld_native="$(to_native_path "$bld")"
-
-    cat >"${bld}/CMakeLists.txt" <<EOF
+  cat >"${bld}/CMakeLists.txt" <<EOF
 cmake_minimum_required(VERSION 3.15)
 project(mp3lame C)
 
@@ -1030,7 +1087,7 @@ add_library(mp3lame STATIC
   "${lame_src_native}/libmp3lame/util.c"
   "${lame_src_native}/libmp3lame/vbrquantize.c"
   "${lame_src_native}/libmp3lame/version.c"
-  "${lame_src_native}/libmp3lame/vector/xmm_quantize_sub.c"
+  ${xmm_source}
 )
 
 target_include_directories(mp3lame PRIVATE
@@ -1042,35 +1099,14 @@ target_include_directories(mp3lame PRIVATE
 target_compile_definitions(mp3lame PRIVATE
   HAVE_CONFIG_H
   NDEBUG
-  WIN32
-  _WINDOWS
-  _CRT_SECURE_NO_WARNINGS
-  _CRT_SECURE_NO_DEPRECATE
-  _CRT_NONSTDC_NO_DEPRECATE
+  ${platform_defs}
 )
 
 install(TARGETS mp3lame ARCHIVE DESTINATION lib)
 install(FILES "${lame_src_native}/include/lame.h" DESTINATION include/lame)
 EOF
 
-    run_cmake_build "$bld" "${bld}/out"
-  else
-    rm -rf "$bld"
-    mkdir -p "$bld"
-    (
-      cd "$bld"
-      CFLAGS="-O2 -fPIC" "${src}/configure" \
-        --prefix="$PREFIX" \
-        --enable-static \
-        --disable-shared \
-        --disable-frontend \
-        --disable-decoder \
-        --disable-gtktest \
-        --enable-nasm=no
-      make -j"$JOBS"
-      make install
-    )
-  fi
+  run_cmake_build "$bld" "${bld}/out"
 }
 
 # -----------------------------------------------------------------------------
@@ -1121,6 +1157,13 @@ build_x264() {
     )
     [[ -f "${PREFIX}/lib/libx264.lib" ]] || die "x264 build did not produce ${PREFIX}/lib/libx264.lib"
   else
+    local x264_extra=()
+    if [[ "$TARGET_KIND" == "macos" ]]; then
+      x264_extra+=(
+        "--extra-cflags=-mmacosx-version-min=${MACOSX_DEPLOYMENT_TARGET}"
+        "--extra-ldflags=-mmacosx-version-min=${MACOSX_DEPLOYMENT_TARGET}"
+      )
+    fi
     (
       cd "$bld"
       "${src}/configure" \
@@ -1135,7 +1178,8 @@ build_x264() {
         --disable-ffms \
         --disable-gpac \
         --disable-lsmash \
-        --bit-depth=8
+        --bit-depth=8 \
+        "${x264_extra[@]}"
       make -j"$JOBS"
       make install-lib-static
     )
@@ -1359,11 +1403,17 @@ build_ffmpeg() {
       "--extra-ldflags=-LIBPATH:${PREFIX_NATIVE}/lib"
     )
   else
+    local ff_cflags="-I${PREFIX}/include"
+    local ff_ldflags="-L${PREFIX}/lib"
+    if [[ "$TARGET_KIND" == "macos" ]]; then
+      ff_cflags+=" -mmacosx-version-min=${MACOSX_DEPLOYMENT_TARGET}"
+      ff_ldflags+=" -mmacosx-version-min=${MACOSX_DEPLOYMENT_TARGET}"
+    fi
     cfg+=(
       --enable-pthreads
       --enable-pic
-      "--extra-cflags=-I${PREFIX}/include"
-      "--extra-ldflags=-L${PREFIX}/lib"
+      "--extra-cflags=${ff_cflags}"
+      "--extra-ldflags=${ff_ldflags}"
     )
     if [[ "$TARGET_KIND" == "macos" ]]; then
       cfg+=(--target-os=darwin --arch="$TARGET_ARCH")
@@ -1539,6 +1589,47 @@ stage_bundle() {
     system_libs=(m pthread iconv)
   else
     system_libs=(m pthread dl)
+  fi
+
+  if [[ "$TARGET_KIND" != "windows-msvc" ]]; then
+    local config_mak="${BUILD_ROOT}/ffmpeg/ffbuild/config.mak"
+    if [[ -f "$config_mak" ]]; then
+      local prev="" token norm existing found
+      while IFS= read -r token; do
+        token="$(printf '%s' "$token" | tr -d '\r')"
+        if [[ "$prev" == "-framework" ]]; then
+          norm="framework=${token}"
+          prev=""
+        elif [[ "$token" == "-framework" ]]; then
+          prev="-framework"
+          continue
+        elif [[ "$token" == -l* ]]; then
+          norm="${token#-l}"
+        else
+          prev=""
+          continue
+        fi
+        case "$norm" in
+          ""|c|gcc*|av*|sw*|x264|vpx|dav1d|webp*|sharpyuv|mp3lame|opus|vorbis*|ogg|z|zlib)
+            continue
+            ;;
+        esac
+        found=0
+        for existing in "${system_libs[@]}"; do
+          if [[ "$existing" == "$norm" ]]; then
+            found=1
+            break
+          fi
+        done
+        if [[ "$found" -eq 0 ]]; then
+          system_libs+=("$norm")
+        fi
+      done < <(
+        grep -E '^EXTRALIBS-(avfilter|avformat|avcodec|swscale|swresample|avutil)=' "$config_mak" \
+          | sed -E 's/^[^=]+=//' \
+          | tr ' ' '\n' || true
+      )
+    fi
   fi
 
   # 6. Write manifest.json

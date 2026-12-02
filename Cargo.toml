@@ -3,7 +3,7 @@ name = "forma"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95.0"
-description = "Lightweight, single-binary system-tray media converter and quick video editor for Windows, built with Rust, GPUI, and statically linked FFmpeg."
+description = "Lightweight, single-binary system-tray media converter and quick video editor for Windows, macOS, and Linux, built with Rust, GPUI, and statically linked FFmpeg."
 readme = "README.md"
 repository = "https://github.com/XYZ1024-alt/Forma"
 license = "MIT"
@@ -24,10 +24,45 @@ open = { version = "=5.4.1", features = ["shellexecute-on-windows"] }
 raw-window-handle = "=0.6.2"
 rfd = { version = "=0.17.2", default-features = false }
 smallvec = "=1.15.2"
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 tray-icon = { version = "=0.24.2", default-features = false }
 
-[target.'cfg(not(windows))'.dependencies]
+[target.'cfg(target_os = "macos")'.dependencies]
 gpui = { version = "=0.2.2", default-features = false, features = ["font-kit"] }
+objc2 = "=0.6.4"
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = [
+    "std",
+    "objc2-core-foundation",
+    "NSAppearance",
+    "NSApplication",
+    "NSButton",
+    "NSControl",
+    "NSEvent",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSScreen",
+    "NSView",
+    "NSWindow",
+] }
+objc2-core-foundation = { version = "=0.3.2", default-features = false, features = [
+    "std",
+    "CFCGTypes",
+] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = [
+    "std",
+    "objc2-core-foundation",
+    "NSArray",
+    "NSGeometry",
+    "NSObject",
+    "NSThread",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui = { version = "=0.2.2", default-features = false, features = ["font-kit", "x11", "wayland"] }
+ksni = { version = "=0.3.8", default-features = false, features = ["async-io", "blocking"] }
+rfd = { version = "=0.17.2", default-features = false, features = ["xdg-portal", "wayland"] }
+x11rb = { version = "=0.13.1", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "=0.61", features = [
@@ -41,6 +76,8 @@ windows-sys = { version = "=0.61", features = [
 
 [build-dependencies]
 cc = "=1.4.2"
+
+[target.'cfg(windows)'.build-dependencies]
 embed-resource = "=3.0.11"
 
 [profile.dev.package."*"]

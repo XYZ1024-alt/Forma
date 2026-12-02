@@ -33,6 +33,7 @@ pub struct Strings {
     pub theme_light: &'static str,
     pub theme_dark: &'static str,
     pub language_toggle: &'static str,
+    pub toggle_window: &'static str,
     pub quit: &'static str,
     pub drop_here: &'static str,
 
@@ -143,6 +144,7 @@ const ZH_CN: Strings = Strings {
     theme_light: "浅色",
     theme_dark: "深色",
     language_toggle: "EN",
+    toggle_window: "显示 / 隐藏 Forma",
     quit: "退出 Forma",
     drop_here: "松开以添加文件",
 
@@ -250,6 +252,7 @@ const EN: Strings = Strings {
     theme_light: "Light",
     theme_dark: "Dark",
     language_toggle: "中",
+    toggle_window: "Show / Hide Forma",
     quit: "Quit Forma",
     drop_here: "Drop files to add",
 

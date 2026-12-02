@@ -5,6 +5,7 @@ mod formats;
 mod media_ffi;
 mod notify;
 mod platform;
+mod tray;
 mod ui;
 mod video_edit;
 

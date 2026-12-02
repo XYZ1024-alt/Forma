@@ -837,8 +837,24 @@ fn rename_without_replacement(source: &Path, destination: &Path) -> io::Result<(
 
 #[cfg(not(windows))]
 fn rename_without_replacement(source: &Path, destination: &Path) -> io::Result<()> {
-    std::fs::hard_link(source, destination)?;
-    std::fs::remove_file(source)
+    match std::fs::hard_link(source, destination) {
+        Ok(()) => std::fs::remove_file(source),
+        Err(error)
+            if !destination.exists()
+                && (error.kind() == io::ErrorKind::Unsupported
+                    || matches!(error.raw_os_error(), Some(1 | 18 | 31 | 38 | 45 | 95 | 102))) =>
+        {
+            // exFAT / FAT32 / SMB mounts may reject `link(2)` with EPERM/ENOTSUP/EOPNOTSUPP.
+            if destination.exists() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "destination path already exists",
+                ));
+            }
+            std::fs::rename(source, destination)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 #[cfg(test)]

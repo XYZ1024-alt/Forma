@@ -1,11 +1,23 @@
 name: ffmpeg-libs
 
 # Builds Forma's trimmed FFmpeg 7.1 LTS static library dev bundles
-# (include/, lib/, licenses/, manifest.json), validates them with a real C17
-# smoke-link & runtime test, and uploads versioned archives + SHA-256 checksums.
+# (include/, lib/, licenses/, manifest.json) for Windows x64, macOS Apple
+# Silicon, and Linux x64, validates each with a real C17 smoke-link & runtime
+# test, and uploads versioned archives + SHA-256 checksums.
 on:
   workflow_dispatch:
     inputs:
+      targets:
+        description: "Targets to build"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - unix-only
+          - windows
+          - macos
+          - linux
       tag:
         description: "Release tag (optional; defaults to ffmpeg-libs-<ffmpeg_version>)"
         required: false
@@ -21,23 +33,48 @@ permissions:
   contents: write
 
 jobs:
+  plan:
+    name: Resolve target matrix
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.set_matrix.outputs.matrix }}
+    steps:
+      - name: Build target matrix
+        id: set_matrix
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "${{ inputs.targets }}" in
+            all|"")
+              matrix='[{"target":"x86_64-pc-windows-msvc","os":"windows-latest","archive_ext":"zip"},{"target":"aarch64-apple-darwin","os":"macos-latest","archive_ext":"tar.gz"},{"target":"x86_64-unknown-linux-gnu","os":"ubuntu-24.04","archive_ext":"tar.gz"}]'
+              ;;
+            unix-only)
+              matrix='[{"target":"aarch64-apple-darwin","os":"macos-latest","archive_ext":"tar.gz"},{"target":"x86_64-unknown-linux-gnu","os":"ubuntu-24.04","archive_ext":"tar.gz"}]'
+              ;;
+            windows)
+              matrix='[{"target":"x86_64-pc-windows-msvc","os":"windows-latest","archive_ext":"zip"}]'
+              ;;
+            macos)
+              matrix='[{"target":"aarch64-apple-darwin","os":"macos-latest","archive_ext":"tar.gz"}]'
+              ;;
+            linux)
+              matrix='[{"target":"x86_64-unknown-linux-gnu","os":"ubuntu-24.04","archive_ext":"tar.gz"}]'
+              ;;
+            *)
+              echo "Unsupported targets selection: ${{ inputs.targets }}" >&2
+              exit 1
+              ;;
+          esac
+          echo "matrix=${matrix}" >> "$GITHUB_OUTPUT"
+
   build:
     name: Build (${{ matrix.target }})
+    needs: plan
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - target: x86_64-pc-windows-msvc
-            os: windows-latest
-            archive_ext: zip
-          # Future cross-platform targets (uncomment when macOS/Linux support lands):
-          # - target: aarch64-apple-darwin
-          #   os: macos-latest
-          #   archive_ext: tar.gz
-          # - target: x86_64-unknown-linux-gnu
-          #   os: ubuntu-latest
-          #   archive_ext: tar.gz
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
 
     steps:
       - name: Checkout repository
@@ -142,17 +179,24 @@ jobs:
             git
 
       # -----------------------------------------------------------------------
-      # Future macOS / Linux toolchain setup (extensible matrix hooks)
+      # macOS & Linux build dependencies
       # -----------------------------------------------------------------------
       - name: Install macOS build dependencies
         if: runner.os == 'macOS'
         shell: bash
-        run: brew install cmake ninja meson nasm pkg-config
+        run: |
+          set -euo pipefail
+          pkgs=(cmake ninja meson pkg-config)
+          if [[ "${{ matrix.target }}" == x86_64-* ]]; then
+            pkgs+=(nasm)
+          fi
+          brew install "${pkgs[@]}"
 
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         shell: bash
         run: |
+          set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake ninja-build meson nasm pkg-config curl tar xz-utils git
@@ -267,21 +311,53 @@ jobs:
         run: |
           set -euo pipefail
           bundle_dir="$(cd "dist/ffmpeg-libs/${{ matrix.target }}" && pwd)"
-          link_flags="$(python3 - "$bundle_dir/manifest.json" <<'PY'
+          if [[ "${{ runner.os }}" == "macOS" ]]; then
+            export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-11.0}"
+          fi
+          link_flags=()
+          while IFS= read -r flag; do
+            [[ -n "$flag" ]] && link_flags+=("$flag")
+          done < <(python3 - "$bundle_dir/manifest.json" <<'PY'
           import json, sys
           m = json.load(open(sys.argv[1]))
-          flags = [f"-l{x}" for x in m["link_libs"]] + [f"-l{x}" for x in m["system_libs"]]
-          print(" ".join(flags))
+          for lib in m["link_libs"]:
+              print(f"-l{lib}")
+          for sys_lib in m["system_libs"]:
+              if sys_lib.startswith("framework="):
+                  print("-framework")
+                  print(sys_lib.split("=", 1)[1])
+              else:
+                  print(f"-l{sys_lib}")
           PY
-          )"
+          )
           smoke_bin="${RUNNER_TEMP}/ffmpeg-smoke-test"
+          echo "Linking C17 smoke test with: ${link_flags[*]}"
           cc -std=c17 -O2 -Wall -I"${bundle_dir}/include" \
             scripts/ffmpeg-smoke-test.c \
-            -L"${bundle_dir}/lib" ${link_flags} \
+            -L"${bundle_dir}/lib" "${link_flags[@]}" \
             -o "${smoke_bin}"
           "${smoke_bin}"
-          total_bytes="$(find "${bundle_dir}/lib" -maxdepth 1 -name '*.a' -exec wc -c {} + | tail -n 1 | awk '{print $1}')"
-          echo "Total lib/*.a size: ${total_bytes} bytes"
+
+          total_bytes="$(python3 - "$bundle_dir/lib" <<'PY'
+          import glob, os, sys
+          files = sorted(glob.glob(os.path.join(sys.argv[1], "*.a")), key=lambda p: os.path.getsize(p), reverse=True)
+          total = sum(os.path.getsize(p) for p in files)
+          print(total)
+          for p in files:
+              sz = os.path.getsize(p)
+              sys.stderr.write(f"  {os.path.basename(p):<18} {sz:>10,} bytes ({sz/1024:7.1f} KiB)\n")
+          sys.stderr.write(f"  {'TOTAL':<18} {total:>10,} bytes ({total/1048576:.2f} MiB)\n")
+          PY
+          )"
+          lib_count="$(find "${bundle_dir}/lib" -maxdepth 1 -name '*.a' | wc -l | tr -d '[:space:]')"
+          total_mib="$(awk -v b="$total_bytes" 'BEGIN { printf "%.2f", b / 1048576 }')"
+          ff_ver="${{ steps.meta.outputs.ffmpeg_version }}"
+          {
+            echo "### FFmpeg ${ff_ver} Static Bundle (${{ matrix.target }})"
+            echo ""
+            echo "- **Total \`lib/*.a\` size**: **${total_mib} MiB** (${total_bytes} bytes across ${lib_count} static archives)"
+            echo "- **C17 smoke-link & runtime test**: PASSED"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       # -----------------------------------------------------------------------
       # Package archive + SHA-256 checksum & self-test fetch script
@@ -344,6 +420,15 @@ jobs:
           fi
           cat "${archive_path}.sha256"
 
+          # End-to-end verification of scripts/fetch-ffmpeg-libs.sh against the packaged archive
+          fetch_dest="${RUNNER_TEMP}/fetch-verify"
+          bash scripts/fetch-ffmpeg-libs.sh \
+            --archive "${archive_path}" \
+            --target "${target}" \
+            --destination "${fetch_dest}" \
+            --force
+          rm -rf "${fetch_dest}"
+
       - name: Upload bundle artifact
         uses: actions/upload-artifact@v4
         with:
@@ -358,7 +443,7 @@ jobs:
     name: Publish GitHub Release
     needs: build
     if: ${{ inputs.publish_release }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Download built bundle artifacts
         uses: actions/download-artifact@v4
@@ -400,13 +485,21 @@ jobs:
             Prebuilt trimmed FFmpeg ${{ steps.release_meta.outputs.ffmpeg_version }} LTS static library dev bundles for Forma.
 
             - Static libraries only (`libavfilter`, `libavformat`, `libavcodec`, `libswscale`, `libswresample`, `libavutil` + external static C codecs)
-            - Windows x64 MSVC built strictly with dynamic release CRT (`/MD`) for Rust `x86_64-pc-windows-msvc`
+            - Targets:
+              - Windows x64 (`x86_64-pc-windows-msvc`, `/MD` release CRT)
+              - macOS Apple Silicon (`aarch64-apple-darwin`, `MACOSX_DEPLOYMENT_TARGET=11.0`)
+              - Linux x64 (`x86_64-unknown-linux-gnu`, Ubuntu 24.04 glibc)
             - Includes `include/`, `lib/`, `licenses/` (GPLv2+ & third-party notices), and `manifest.json`
             - Verified with C17 static smoke-link & runtime tests in CI
 
             Fetch locally with:
             ```powershell
+            # Windows (PowerShell)
             ./scripts/fetch-ffmpeg-libs.ps1 -Version ${{ steps.release_meta.outputs.ffmpeg_version }} -Tag ${{ steps.release_meta.outputs.tag }}
+            ```
+            ```bash
+            # macOS / Linux
+            ./scripts/fetch-ffmpeg-libs.sh --version ${{ steps.release_meta.outputs.ffmpeg_version }} --tag ${{ steps.release_meta.outputs.tag }}
             ```
           files: |
             release-artifacts/Forma-ffmpeg-libs-*

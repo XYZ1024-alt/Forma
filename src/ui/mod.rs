@@ -14,19 +14,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context as _, Result};
-use gpui::{
-    Animation, AnimationExt as _, App, Application, Bounds, Context, ExternalPaths, FocusHandle,
-    Focusable, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, Point, Render, RenderImage, Subscription, Task, Window, WindowBackgroundAppearance,
-    WindowControlArea, div, ease_out_quint, img, prelude::*, px,
-};
-use tray_icon::{
-    Icon, MouseButton as TrayMouseButton, MouseButtonState, Rect, TrayIcon, TrayIconBuilder,
-    TrayIconEvent,
-    menu::{Menu, MenuEvent, MenuItem},
-};
-
 use crate::{
     conversion::{
         BatchConversionRequest, BatchSummary, ConversionEvent, ConversionFailure, ConversionHandle,
@@ -40,15 +27,23 @@ use crate::{
     },
     notify::UiNotifier,
     platform::{
-        self, FOCUS_LOSS_GRACE, NativeWindowHandle, decode_png_render_image, decode_png_rgba,
-        extract_window_handle, primary_mouse_button_down, rgba_to_render_image,
-        should_defer_focus_hide,
+        self, FOCUS_LOSS_GRACE, NativeAppearance, NativeWindowHandle, TrayRect,
+        decode_png_render_image, decode_png_rgba, extract_window_handle, primary_mouse_button_down,
+        rgba_to_render_image, should_defer_focus_hide,
     },
+    tray::{TrayCommand, TrayController},
     video_edit::{
         CropRatio, MIN_CLIP_DURATION_SECS, ProbeEvent, Rotation, SpeedPreset, ThumbnailEvent,
         ThumbnailSlot, VideoEditSettings, VideoMetadata, format_timestamp, parse_timestamp,
         spawn_thumbnail_extract, spawn_video_probe,
     },
+};
+use anyhow::{Context as _, Result};
+use gpui::{
+    Animation, AnimationExt as _, App, Application, Bounds, Context, ExternalPaths, FocusHandle,
+    Focusable, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    Pixels, Point, Render, RenderImage, Subscription, Task, Window, WindowBackgroundAppearance,
+    WindowControlArea, div, ease_out_quint, img, prelude::*, px,
 };
 
 use self::{
@@ -152,10 +147,8 @@ pub(super) enum ConvertFormatGroup {
 }
 
 struct TrayHandles {
-    tray_icon: TrayIcon,
-    quit_item: MenuItem,
-    tray_events: mpsc::Receiver<TrayIconEvent>,
-    menu_events: mpsc::Receiver<MenuEvent>,
+    tray: Option<TrayController>,
+    tray_commands: mpsc::Receiver<TrayCommand>,
     wake_rx: async_channel::Receiver<()>,
     notifier: UiNotifier,
 }
@@ -203,10 +196,8 @@ pub(super) struct FormaApp {
     probe_rx: mpsc::Receiver<ProbeEvent>,
     thumb_tx: mpsc::Sender<ThumbnailEvent>,
     thumb_rx: mpsc::Receiver<ThumbnailEvent>,
-    tray_events: mpsc::Receiver<TrayIconEvent>,
-    menu_events: mpsc::Receiver<MenuEvent>,
-    _tray_icon: TrayIcon,
-    quit_item: MenuItem,
+    tray: Option<TrayController>,
+    tray_commands: mpsc::Receiver<TrayCommand>,
     window_visible: bool,
     focused_since_show: bool,
     focus_lost_at: Option<Instant>,
@@ -221,68 +212,67 @@ pub(super) struct FormaApp {
     _dialog_task: Option<Task<()>>,
 }
 
-/// Launch the GPUI application with the system tray icon and hidden studio popup window.
+fn native_appearance(mode: ThemeMode, resolved_is_dark: bool) -> NativeAppearance {
+    match mode {
+        ThemeMode::System => NativeAppearance::System { resolved_is_dark },
+        ThemeMode::Light => NativeAppearance::Light,
+        ThemeMode::Dark => NativeAppearance::Dark,
+    }
+}
+
+/// Launch the GPUI application with the native system tray icon and studio window.
 pub fn run() -> Result<()> {
     let (icon_rgba, icon_w, icon_h) =
         decode_png_rgba(APP_ICON_PNG).context("failed to decode the Forma tray icon")?;
-    let tray_icon_image =
-        Icon::from_rgba(icon_rgba, icon_w, icon_h).context("failed to create the tray icon")?;
     let app_icon =
         decode_png_render_image(APP_ICON_PNG).context("failed to build the GPUI app icon")?;
 
-    let (wake_tx, wake_rx) = async_channel::bounded::<()>(1);
-    let notifier = UiNotifier::new(move || {
-        let _ = wake_tx.try_send(());
-    });
-
-    let default_strings = strings_for(Language::default());
-    let quit_item = MenuItem::with_id("quit", default_strings.quit, true, None);
-    let menu = Menu::new();
-    menu.append(&quit_item)
-        .context("failed to create the tray menu")?;
-    let tray_icon = TrayIconBuilder::new()
-        .with_tooltip("Forma")
-        .with_icon(tray_icon_image)
-        .with_menu(Box::new(menu))
-        .with_menu_on_left_click(false)
-        .build()
-        .context("failed to create the system tray icon")?;
-
-    let (tray_event_tx, tray_events) = mpsc::channel();
-    let tray_notifier = notifier.clone();
-    TrayIconEvent::set_event_handler(Some(move |event| {
-        if tray_event_tx.send(event).is_ok() {
-            tray_notifier.notify();
-        }
-    }));
-
-    let (menu_event_tx, menu_events) = mpsc::channel();
-    let menu_notifier = notifier.clone();
-    MenuEvent::set_event_handler(Some(move |event| {
-        if menu_event_tx.send(event).is_ok() {
-            menu_notifier.notify();
-        }
-    }));
-
-    let mut tray_slot = Some(TrayHandles {
-        tray_icon,
-        quit_item,
-        tray_events,
-        menu_events,
-        wake_rx,
-        notifier,
-    });
+    let mut icon_slot = Some((icon_rgba, icon_w, icon_h));
 
     Application::new().run(move |cx: &mut App| {
+        platform::configure_app_for_tray();
+
+        let (wake_tx, wake_rx) = async_channel::bounded::<()>(1);
+        let notifier = UiNotifier::new(move || {
+            let _ = wake_tx.try_send(());
+        });
+
+        let (icon_rgba, icon_w, icon_h) = icon_slot
+            .take()
+            .expect("Application::run callback only runs once");
+        let default_strings = strings_for(Language::default());
+        let (tray_tx, tray_commands) = mpsc::channel();
+        let tray = match TrayController::new(
+            icon_rgba,
+            icon_w,
+            icon_h,
+            default_strings.toggle_window,
+            default_strings.quit,
+            tray_tx,
+            notifier.clone(),
+        ) {
+            Ok(tray) => tray,
+            Err(error) => {
+                eprintln!("failed to initialize Forma system tray: {error:#}");
+                cx.quit();
+                return;
+            }
+        };
+
+        let tray_handles = TrayHandles {
+            tray,
+            tray_commands,
+            wake_rx,
+            notifier,
+        };
+
         let window_options = platform::popup_window_options(
             POPUP_WIDTH,
             POPUP_HEIGHT,
             WindowBackgroundAppearance::Blurred,
+            cx,
         );
 
-        let tray = tray_slot
-            .take()
-            .expect("Application::run callback only runs once");
         let app_icon = Arc::clone(&app_icon);
 
         if let Err(error) = cx.open_window(window_options, move |window, cx| {
@@ -290,9 +280,12 @@ pub fn run() -> Result<()> {
             if let Some(handle) = native_handle {
                 platform::configure_popup_window(handle);
                 let initial_theme = Theme::resolve(ThemeMode::default(), window.appearance());
-                platform::set_window_dark_mode(handle, initial_theme.is_dark);
+                platform::set_window_appearance(
+                    handle,
+                    native_appearance(ThemeMode::default(), initial_theme.is_dark),
+                );
             }
-            cx.new(|cx| FormaApp::new(window, cx, native_handle, app_icon, tray))
+            cx.new(|cx| FormaApp::new(window, cx, native_handle, app_icon, tray_handles))
         }) {
             eprintln!("failed to open Forma window: {error:#}");
             cx.quit();
@@ -313,15 +306,19 @@ impl FormaApp {
         let focus_handle = cx.focus_handle();
         let (probe_tx, probe_rx) = mpsc::channel();
         let (thumb_tx, thumb_rx) = mpsc::channel();
+        let starts_visible = platform::starts_visible();
+        if starts_visible {
+            window.focus(&focus_handle);
+        }
 
         let weak_for_close = cx.weak_entity();
-        window.on_window_should_close(cx, move |_window, cx| {
+        window.on_window_should_close(cx, move |window, cx| {
             weak_for_close
                 .update(cx, |this, cx| {
                     if this.quit_requested {
                         return true;
                     }
-                    this.hide_window(cx);
+                    this.close_or_hide_window(window, cx);
                     false
                 })
                 .unwrap_or(true)
@@ -389,12 +386,10 @@ impl FormaApp {
             probe_rx,
             thumb_tx,
             thumb_rx,
-            tray_events: tray.tray_events,
-            menu_events: tray.menu_events,
-            _tray_icon: tray.tray_icon,
-            quit_item: tray.quit_item,
-            window_visible: false,
-            focused_since_show: false,
+            tray: tray.tray,
+            tray_commands: tray.tray_commands,
+            window_visible: starts_visible,
+            focused_since_show: starts_visible,
             focus_lost_at: None,
             dialog_open: false,
             quit_requested: false,
@@ -408,49 +403,59 @@ impl FormaApp {
         }
     }
 
-    fn sync_native_theme(&self, window: &Window) {
-        if let Some(handle) = self.native_handle {
+    fn resolve_native_handle(&mut self, window: &Window) -> Option<NativeWindowHandle> {
+        if self.native_handle.is_none() {
+            self.native_handle = extract_window_handle(window);
+        }
+        self.native_handle
+    }
+
+    fn can_hide_to_tray(&self) -> bool {
+        self.tray.as_ref().is_some_and(TrayController::is_active)
+    }
+
+    fn sync_native_theme(&mut self, window: &Window) {
+        if let Some(handle) = self.resolve_native_handle(window) {
             let resolved = Theme::resolve(self.theme_mode, window.appearance());
-            platform::set_window_dark_mode(handle, resolved.is_dark);
+            platform::set_window_appearance(
+                handle,
+                native_appearance(self.theme_mode, resolved.is_dark),
+            );
         }
     }
 
     fn drain_all_events(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.drain_menu_events(cx);
+        self.drain_tray_commands(window, cx);
         if self.quit_requested && self.conversion.is_none() {
             return;
         }
-        self.drain_tray_events(window, cx);
         self.drain_conversion_events(cx);
         self.drain_probe_events(cx);
         self.drain_thumbnail_events(cx);
         cx.notify();
     }
 
-    fn drain_menu_events(&mut self, cx: &mut Context<Self>) {
-        if self
-            .menu_events
-            .try_iter()
-            .any(|event| event.id.0 == "quit")
-        {
-            self.request_quit(cx);
-        }
-    }
-
-    fn drain_tray_events(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let events: Vec<_> = self.tray_events.try_iter().collect();
-        for event in events {
-            if let TrayIconEvent::Click {
-                button: TrayMouseButton::Left,
-                button_state: MouseButtonState::Up,
-                rect,
-                ..
-            } = event
-            {
-                if self.window_visible {
-                    self.hide_window(cx);
-                } else {
-                    self.show_popup(rect, window);
+    fn drain_tray_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let commands: Vec<_> = self.tray_commands.try_iter().collect();
+        for command in commands {
+            match command {
+                TrayCommand::Quit => {
+                    self.request_quit(cx);
+                    return;
+                }
+                TrayCommand::ToggleAt(rect) => {
+                    if self.window_visible {
+                        self.hide_window(window, cx);
+                    } else {
+                        self.show_popup(Some(rect), window);
+                    }
+                }
+                TrayCommand::Toggle => {
+                    if self.window_visible {
+                        self.hide_window(window, cx);
+                    } else {
+                        self.show_popup(None, window);
+                    }
                 }
             }
         }
@@ -600,16 +605,25 @@ impl FormaApp {
         }
     }
 
-    fn show_popup(&mut self, tray_rect: Rect, window: &mut Window) {
+    fn show_popup(&mut self, tray_rect: Option<TrayRect>, window: &mut Window) {
         if self.quit_requested {
             return;
         }
         self.sync_native_theme(window);
-        let focused_now = if let Some(handle) = self.native_handle {
-            platform::show_popup_near_tray(handle, tray_rect, POPUP_WIDTH, POPUP_HEIGHT);
-            platform::is_window_foreground(handle)
+        let anchor_rect = tray_rect.or_else(|| self.tray.as_ref().and_then(TrayController::rect));
+        let focused_now = if let Some(handle) = self.resolve_native_handle(window) {
+            let shown = if let Some(rect) = anchor_rect {
+                platform::show_popup_near_tray(handle, rect, POPUP_WIDTH, POPUP_HEIGHT)
+            } else {
+                platform::show_popup_window(handle, None, None)
+            };
+            if !shown {
+                window.activate_window();
+            }
+            platform::is_window_foreground(handle) || window.is_window_active()
         } else {
-            false
+            window.activate_window();
+            window.is_window_active()
         };
         window.focus(&self.focus_handle);
         self.window_visible = true;
@@ -644,7 +658,11 @@ impl FormaApp {
             self._focus_hide_task = None;
             return;
         }
-        if self.pinned || self.dialog_open || !self.focused_since_show {
+        if !platform::auto_hides_on_focus_loss()
+            || self.pinned
+            || self.dialog_open
+            || !self.focused_since_show
+        {
             return;
         }
         self.focus_lost_at.get_or_insert_with(Instant::now);
@@ -652,7 +670,7 @@ impl FormaApp {
     }
 
     fn schedule_focus_hide_check(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.pinned || self.dialog_open {
+        if !platform::auto_hides_on_focus_loss() || self.pinned || self.dialog_open {
             self.focus_lost_at = None;
             self._focus_hide_task = None;
             return;
@@ -664,7 +682,7 @@ impl FormaApp {
         let has_external_drag = cx.has_active_drag();
         let primary_down = primary_mouse_button_down();
         if !should_defer_focus_hide(has_external_drag, primary_down, elapsed) {
-            self.hide_window(cx);
+            self.hide_window(window, cx);
             return;
         }
 
@@ -704,9 +722,9 @@ impl FormaApp {
         }
     }
 
-    fn toggle_pin(&mut self, cx: &mut Context<Self>) {
+    fn toggle_pin(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.pinned = !self.pinned;
-        if let Some(handle) = self.native_handle {
+        if let Some(handle) = self.resolve_native_handle(window) {
             platform::set_window_topmost(handle, self.pinned);
         }
         if self.pinned {
@@ -725,7 +743,10 @@ impl FormaApp {
 
     fn toggle_language(&mut self, cx: &mut Context<Self>) {
         self.language = self.language.toggle();
-        self.quit_item.set_text(strings_for(self.language).quit);
+        if let Some(tray) = &self.tray {
+            let strings = strings_for(self.language);
+            tray.set_labels(strings.toggle_window, strings.quit);
+        }
         cx.notify();
     }
 
@@ -1185,7 +1206,12 @@ impl FormaApp {
             return;
         }
 
-        if mods.control && !mods.alt && !mods.shift && !mods.platform {
+        let primary_mod = if cfg!(target_os = "macos") {
+            mods.platform && !mods.control
+        } else {
+            mods.control && !mods.platform
+        };
+        if primary_mod && !mods.alt && !mods.shift {
             match key {
                 "1" => {
                     self.switch_tab(ActiveTab::Convert, cx);
@@ -1193,6 +1219,14 @@ impl FormaApp {
                 }
                 "2" => {
                     self.switch_tab(ActiveTab::VideoEdit, cx);
+                    return;
+                }
+                "w" if cfg!(target_os = "macos") => {
+                    self.close_or_hide_window(window, cx);
+                    return;
+                }
+                "q" => {
+                    self.request_quit(cx);
                     return;
                 }
                 _ => {}
@@ -1204,7 +1238,7 @@ impl FormaApp {
         }
 
         match key {
-            "escape" => self.hide_window(cx),
+            "escape" => self.close_or_hide_window(window, cx),
             "enter" if matches!(self.state, AppState::Idle) => match self.active_tab {
                 ActiveTab::Convert => self.start_conversion(cx),
                 ActiveTab::VideoEdit => self.start_video_edit(cx),
@@ -1238,7 +1272,10 @@ impl FormaApp {
         self.focus_lost_at = None;
         self.focused_since_show = if self.window_visible {
             if let Some(handle) = self.native_handle {
-                platform::set_window_topmost(handle, true);
+                platform::set_window_topmost(
+                    handle,
+                    self.pinned || platform::auto_hides_on_focus_loss(),
+                );
                 platform::focus_window(handle);
                 platform::is_window_foreground(handle)
             } else {
@@ -1546,7 +1583,7 @@ impl FormaApp {
         }
     }
 
-    pub(super) fn hide_window(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn hide_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.state, AppState::Completed { .. }) {
             self.reset_after_completed(cx);
         }
@@ -1557,10 +1594,38 @@ impl FormaApp {
         self.focused_since_show = false;
         self.focus_lost_at = None;
         self._focus_hide_task = None;
-        if let Some(handle) = self.native_handle {
-            platform::hide_popup_window(handle);
+        let hidden = self
+            .resolve_native_handle(window)
+            .is_some_and(platform::hide_popup_window);
+        if !hidden {
+            window.minimize_window();
         }
         cx.notify();
+    }
+
+    pub(super) fn close_or_hide_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.can_hide_to_tray() {
+            self.hide_window(window, cx);
+        } else {
+            self.request_quit(cx);
+        }
+    }
+
+    fn start_titlebar_drag(&mut self, window: &mut Window) {
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(handle) = self.resolve_native_handle(window) {
+                platform::start_window_drag(handle);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            window.start_window_move();
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let _ = window;
+        }
     }
 
     pub(super) fn pick_edit_video(&mut self, cx: &mut Context<Self>) {
@@ -2006,6 +2071,16 @@ impl FormaApp {
                     .gap(px(7.0))
                     .pr(px(6.0))
                     .window_control_area(WindowControlArea::Drag)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _event: &MouseDownEvent, window, cx| {
+                            if this.focused_time_field.is_some() {
+                                this.commit_focused_time_field(cx);
+                            }
+                            this.start_titlebar_drag(window);
+                            cx.stop_propagation();
+                        }),
+                    )
                     .child(
                         img(Arc::clone(&self.app_icon))
                             .size(px(20.0))
@@ -2060,7 +2135,17 @@ impl FormaApp {
                 div()
                     .flex_1()
                     .h_full()
-                    .window_control_area(WindowControlArea::Drag),
+                    .window_control_area(WindowControlArea::Drag)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _event: &MouseDownEvent, window, cx| {
+                            if this.focused_time_field.is_some() {
+                                this.commit_focused_time_field(cx);
+                            }
+                            this.start_titlebar_drag(window);
+                            cx.stop_propagation();
+                        }),
+                    ),
             )
             .child(
                 div()
@@ -2078,8 +2163,8 @@ impl FormaApp {
                                 })
                                 .into()
                             })
-                            .on_click(cx.listener(|this, _, _window, cx| {
-                                this.toggle_pin(cx);
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_pin(window, cx);
                             })),
                     )
                     .child(
@@ -2132,8 +2217,8 @@ impl FormaApp {
                                 })
                                 .into()
                             })
-                            .on_click(cx.listener(|this, _, _window, cx| {
-                                this.hide_window(cx);
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.close_or_hide_window(window, cx);
                             })),
                     ),
             )

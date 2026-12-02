@@ -1,94 +1,273 @@
 use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context as _, Result};
+#[cfg(windows)]
+use gpui::TitlebarOptions;
+#[cfg(target_os = "linux")]
+use gpui::WindowDecorations;
+#[cfg(any(windows, target_os = "macos"))]
+use gpui::point;
 use gpui::{
-    Bounds, RenderImage, TitlebarOptions, WindowBackgroundAppearance, WindowBounds, WindowKind,
-    WindowOptions, point, px, size,
+    App, Bounds, RenderImage, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
+    px, size,
 };
 use image::{Frame, RgbaImage};
+#[cfg(any(windows, target_os = "macos"))]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use smallvec::SmallVec;
-use tray_icon::Rect;
 
 pub const FOCUS_LOSS_GRACE: Duration = Duration::from_secs(2);
+#[allow(dead_code)]
 pub const POPUP_EDGE_GAP: i32 = 8;
 
-/// Physical screen coordinates in device pixels.
+/// Screen coordinates in pixels (physical on Windows, logical points on macOS).
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PixelPoint {
     pub x: i32,
     pub y: i32,
 }
 
+#[allow(dead_code)]
 impl PixelPoint {
     pub const fn new(x: i32, y: i32) -> Self {
         Self { x, y }
     }
 }
 
-/// Physical pixel dimensions in device pixels.
+/// Dimensions in pixels (physical on Windows, logical points on macOS).
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PixelSize {
     pub width: u32,
     pub height: u32,
 }
 
+#[allow(dead_code)]
 impl PixelSize {
     pub const fn new(width: u32, height: u32) -> Self {
         Self { width, height }
     }
 }
 
-/// Physical monitor bounding box in virtual desktop coordinates.
+/// Monitor bounding box in virtual desktop coordinates.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MonitorBounds {
     pub position: PixelPoint,
     pub size: PixelSize,
 }
 
+/// Platform-agnostic bounding rectangle for a system tray icon.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TrayRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl TrayRect {
+    #[allow(dead_code)]
+    pub const fn new(x: f64, y: f64, width: u32, height: u32) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+impl From<tray_icon::Rect> for TrayRect {
+    fn from(rect: tray_icon::Rect) -> Self {
+        Self {
+            x: rect.position.x,
+            y: rect.position.y,
+            width: rect.size.width,
+            height: rect.size.height,
+        }
+    }
+}
+
+/// Native window chrome appearance synchronized with Forma's theme mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeAppearance {
+    /// Follow the operating system appearance (`resolved_is_dark` is used by Windows DWM).
+    System {
+        resolved_is_dark: bool,
+    },
+    Light,
+    Dark,
+}
+
 /// Opaque native window handle extracted from a GPUI `Window`.
+///
+/// - Windows: Win32 `HWND`
+/// - macOS: AppKit `NSView *`
+/// - Linux (X11): X11 `Window` ID (`None` on Wayland)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NativeWindowHandle(pub isize);
 
-/// Build the verified Windows frameless tray-popup `WindowOptions`.
+/// Configure application-level tray behavior after GPUI initializes the native runtime.
 ///
-/// Uses `WindowKind::PopUp` with `appears_transparent: false` paired with
-/// [`configure_popup_window`] (which sets `WS_POPUP`, `WS_EX_TOOLWINDOW`,
-/// `HWND_TOPMOST`, and Win11 `DWMWCP_ROUND`). This avoids GPUI's `WM_NCCALCSIZE`
-/// `(16, 9)` non-client frame inset and top-edge `HTTOP` resize cursor while keeping
-/// native `WindowControlArea::Drag` (`HTCAPTION`) titlebar dragging intact.
+/// On macOS, GPUI sets `NSApplicationActivationPolicyRegular` in `did_finish_launching`.
+/// Switching back to `Accessory` keeps Forma as a menu-bar utility without a Dock icon.
+pub fn configure_app_for_tray() {
+    imp::configure_app_for_tray();
+}
+
+/// Whether Forma's studio window should appear immediately on launch.
+///
+/// Windows and macOS launch hidden in the system tray / menu bar; Linux launches visible
+/// so users on desktops without a StatusNotifier tray host are never stranded.
+pub const fn starts_visible() -> bool {
+    cfg!(target_os = "linux")
+}
+
+/// Whether losing focus should automatically hide the popup window when unpinned.
+pub const fn auto_hides_on_focus_loss() -> bool {
+    !cfg!(target_os = "linux")
+}
+
+/// Build platform-appropriate `WindowOptions` for Forma's frameless studio window.
+///
+/// - **Windows**: `WindowKind::PopUp` with `appears_transparent: false` paired with
+///   [`configure_popup_window`] (`WS_POPUP`, `WS_EX_TOOLWINDOW`, `HWND_TOPMOST`,
+///   Win11 `DWMWCP_ROUND`), avoiding GPUI's `WM_NCCALCSIZE` non-client inset while keeping
+///   `WindowControlArea::Drag` (`HTCAPTION`) intact.
+/// - **macOS**: `WindowKind::PopUp` with `titlebar: None` (no duplicate native titlebar),
+///   initially hidden until the menu-bar icon is clicked.
+/// - **Linux**: Centered `WindowKind::Normal` with client-side decorations (`titlebar: None`),
+///   `app_id: "forma"`, initially visible.
 pub fn popup_window_options(
     logical_width: f32,
     logical_height: f32,
     window_background: WindowBackgroundAppearance,
+    _cx: &App,
 ) -> WindowOptions {
-    WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds {
-            origin: point(px(0.0), px(0.0)),
-            size: size(px(logical_width), px(logical_height)),
-        })),
-        titlebar: Some(TitlebarOptions {
-            title: Some("Forma".into()),
-            appears_transparent: false,
-            traffic_light_position: None,
-        }),
-        focus: false,
-        show: false,
-        kind: WindowKind::PopUp,
-        is_movable: true,
-        is_resizable: false,
-        is_minimizable: false,
-        window_background,
-        ..Default::default()
+    #[cfg(windows)]
+    {
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds {
+                origin: point(px(0.0), px(0.0)),
+                size: size(px(logical_width), px(logical_height)),
+            })),
+            titlebar: Some(TitlebarOptions {
+                title: Some("Forma".into()),
+                appears_transparent: false,
+                traffic_light_position: None,
+            }),
+            focus: false,
+            show: false,
+            kind: WindowKind::PopUp,
+            is_movable: true,
+            is_resizable: false,
+            is_minimizable: false,
+            window_background,
+            ..Default::default()
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds {
+                origin: point(px(0.0), px(0.0)),
+                size: size(px(logical_width), px(logical_height)),
+            })),
+            titlebar: None,
+            focus: false,
+            show: false,
+            kind: WindowKind::PopUp,
+            is_movable: true,
+            is_resizable: false,
+            is_minimizable: false,
+            window_background,
+            ..Default::default()
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(px(logical_width), px(logical_height)),
+                _cx,
+            ))),
+            titlebar: None,
+            focus: true,
+            show: true,
+            kind: WindowKind::Normal,
+            is_movable: true,
+            is_resizable: false,
+            is_minimizable: true,
+            window_background,
+            app_id: Some("forma".to_owned()),
+            window_decorations: Some(WindowDecorations::Client),
+            ..Default::default()
+        }
+    }
+
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(px(logical_width), px(logical_height)),
+                _cx,
+            ))),
+            titlebar: None,
+            focus: true,
+            show: true,
+            kind: WindowKind::Normal,
+            is_movable: true,
+            is_resizable: false,
+            is_minimizable: true,
+            window_background,
+            ..Default::default()
+        }
     }
 }
 
-/// Extract the Win32 `HWND` (as a `NativeWindowHandle`) from a GPUI `Window`.
+/// Extract the native window handle from a GPUI `Window`.
+///
+/// Note: GPUI 0.2.2's X11 backend leaves `HasWindowHandle::window_handle` unimplemented
+/// (panics), so Linux resolves the X11 window ID safely via `_NET_WM_PID` instead.
 pub fn extract_window_handle(window: &gpui::Window) -> Option<NativeWindowHandle> {
-    let handle = HasWindowHandle::window_handle(window).ok()?;
-    match handle.as_raw() {
-        RawWindowHandle::Win32(win32) => Some(NativeWindowHandle(win32.hwnd.get())),
-        _ => None,
+    #[cfg(windows)]
+    {
+        let handle = HasWindowHandle::window_handle(window).ok()?;
+        match handle.as_raw() {
+            RawWindowHandle::Win32(win32) => Some(NativeWindowHandle(win32.hwnd.get())),
+            _ => None,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let handle = HasWindowHandle::window_handle(window).ok()?;
+        match handle.as_raw() {
+            RawWindowHandle::AppKit(appkit) => {
+                Some(NativeWindowHandle(appkit.ns_view.as_ptr() as isize))
+            }
+            _ => None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let _ = window;
+        imp::find_x11_window()
+    }
+
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        let _ = window;
+        None
     }
 }
 
@@ -125,18 +304,19 @@ pub fn decode_png_render_image(bytes: &[u8]) -> Result<Arc<RenderImage>> {
         .context("decoded PNG buffer dimensions did not match raw RGBA byte length")
 }
 
-/// Compute the physical screen position for the tray popup window near `tray`,
+/// Compute the screen position for the tray popup window near `tray`,
 /// keeping the entire popup clamped inside the monitor that owns the tray icon.
+#[allow(dead_code)]
 pub fn popup_position(
-    tray: Rect,
+    tray: TrayRect,
     monitors: &[MonitorBounds],
     window_size: PixelSize,
     gap: i32,
 ) -> Option<PixelPoint> {
-    let tray_left = tray.position.x.round() as i64;
-    let tray_top = tray.position.y.round() as i64;
-    let tray_right = tray_left + i64::from(tray.size.width);
-    let tray_bottom = tray_top + i64::from(tray.size.height);
+    let tray_left = tray.x.round() as i64;
+    let tray_top = tray.y.round() as i64;
+    let tray_right = tray_left + i64::from(tray.width);
+    let tray_bottom = tray_top + i64::from(tray.height);
     let tray_center_x = (tray_left + tray_right) / 2;
     let tray_center_y = (tray_top + tray_bottom) / 2;
 
@@ -233,12 +413,17 @@ mod imp {
         core::BOOL,
     };
 
-    use super::{MonitorBounds, NativeWindowHandle, PixelPoint, PixelSize};
+    use super::{
+        MonitorBounds, NativeAppearance, NativeWindowHandle, POPUP_EDGE_GAP, PixelPoint, PixelSize,
+        TrayRect, popup_position,
+    };
 
     #[inline]
     fn as_hwnd(handle: NativeWindowHandle) -> HWND {
         handle.0 as HWND
     }
+
+    pub fn configure_app_for_tray() {}
 
     pub fn configure_popup_window(handle: NativeWindowHandle) {
         let hwnd = as_hwnd(handle);
@@ -275,7 +460,7 @@ mod imp {
         }
     }
 
-    pub fn window_scale_factor(handle: NativeWindowHandle) -> f32 {
+    fn window_scale_factor(handle: NativeWindowHandle) -> f32 {
         let dpi = unsafe { GetDpiForWindow(as_hwnd(handle)) };
         if dpi == 0 {
             1.0
@@ -284,7 +469,7 @@ mod imp {
         }
     }
 
-    pub fn scale_factor_for_point(point: PixelPoint) -> Option<f32> {
+    fn scale_factor_for_point(point: PixelPoint) -> Option<f32> {
         let pt = POINT {
             x: point.x,
             y: point.y,
@@ -303,7 +488,7 @@ mod imp {
         }
     }
 
-    pub fn window_border_offset(handle: NativeWindowHandle) -> (i32, i32) {
+    fn window_border_offset(handle: NativeWindowHandle) -> (i32, i32) {
         let hwnd = as_hwnd(handle);
         unsafe {
             let mut window_rect: RECT = zeroed();
@@ -325,7 +510,7 @@ mod imp {
         handle: NativeWindowHandle,
         position: Option<PixelPoint>,
         physical_outer_size: Option<PixelSize>,
-    ) {
+    ) -> bool {
         let hwnd = as_hwnd(handle);
         let mut flags = SWP_SHOWWINDOW;
         let (x, y) = match position {
@@ -348,12 +533,40 @@ mod imp {
             SetForegroundWindow(hwnd);
             SetFocus(hwnd);
         }
+        true
     }
 
-    pub fn hide_popup_window(handle: NativeWindowHandle) {
+    pub fn show_popup_near_tray(
+        handle: NativeWindowHandle,
+        tray: TrayRect,
+        logical_width: f32,
+        logical_height: f32,
+    ) -> bool {
+        let tray_center = PixelPoint::new(
+            tray.x.round() as i32 + (tray.width / 2) as i32,
+            tray.y.round() as i32 + (tray.height / 2) as i32,
+        );
+        let scale =
+            scale_factor_for_point(tray_center).unwrap_or_else(|| window_scale_factor(handle));
+        let (border_w, border_h) = window_border_offset(handle);
+        let outer_size = PixelSize::new(
+            ((logical_width * scale).round().max(1.0) as i32 + border_w).max(1) as u32,
+            ((logical_height * scale).round().max(1.0) as i32 + border_h).max(1) as u32,
+        );
+
+        let monitors = enumerate_monitors();
+        let position = popup_position(tray, &monitors, outer_size, POPUP_EDGE_GAP).or_else(|| {
+            primary_monitor()
+                .and_then(|monitor| popup_position(tray, &[monitor], outer_size, POPUP_EDGE_GAP))
+        });
+        show_popup_window(handle, position, Some(outer_size))
+    }
+
+    pub fn hide_popup_window(handle: NativeWindowHandle) -> bool {
         unsafe {
             ShowWindow(as_hwnd(handle), SW_HIDE);
         }
+        true
     }
 
     pub fn set_window_topmost(handle: NativeWindowHandle, topmost: bool) {
@@ -376,7 +589,12 @@ mod imp {
         }
     }
 
-    pub fn set_window_dark_mode(handle: NativeWindowHandle, is_dark: bool) {
+    pub fn set_window_appearance(handle: NativeWindowHandle, appearance: NativeAppearance) {
+        let is_dark = match appearance {
+            NativeAppearance::System { resolved_is_dark } => resolved_is_dark,
+            NativeAppearance::Light => false,
+            NativeAppearance::Dark => true,
+        };
         let hwnd = as_hwnd(handle);
         let dark_value: BOOL = if is_dark { TRUE } else { 0 };
         unsafe {
@@ -402,7 +620,7 @@ mod imp {
         unsafe { GetForegroundWindow() == as_hwnd(handle) }
     }
 
-    pub fn enumerate_monitors() -> Vec<MonitorBounds> {
+    fn enumerate_monitors() -> Vec<MonitorBounds> {
         let mut monitors = Vec::new();
         let data = (&raw mut monitors) as LPARAM;
         unsafe {
@@ -416,7 +634,7 @@ mod imp {
         monitors
     }
 
-    pub fn primary_monitor() -> Option<MonitorBounds> {
+    fn primary_monitor() -> Option<MonitorBounds> {
         let mut primary: Option<MonitorBounds> = None;
         let data = (&raw mut primary) as LPARAM;
         unsafe {
@@ -480,49 +698,441 @@ mod imp {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 mod imp {
-    use super::{MonitorBounds, NativeWindowHandle, PixelPoint, PixelSize};
+    use objc2::{MainThreadMarker, rc::Retained};
+    use objc2_app_kit::{
+        NSAppearance, NSAppearanceCustomization as _, NSAppearanceNameAqua,
+        NSAppearanceNameDarkAqua, NSApplication, NSApplicationActivationPolicy, NSEvent,
+        NSFloatingWindowLevel, NSNormalWindowLevel, NSScreen, NSView, NSWindow, NSWindowButton,
+        NSWindowCollectionBehavior,
+    };
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
 
-    pub fn configure_popup_window(_handle: NativeWindowHandle) {}
+    use super::{
+        MonitorBounds, NativeAppearance, NativeWindowHandle, POPUP_EDGE_GAP, PixelPoint, PixelSize,
+        TrayRect, popup_position,
+    };
 
-    pub fn window_scale_factor(_handle: NativeWindowHandle) -> f32 {
-        1.0
+    fn ns_window_from_handle(handle: NativeWindowHandle) -> Option<Retained<NSWindow>> {
+        let _mtm = MainThreadMarker::new()?;
+        let ptr = handle.0 as *const NSView;
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `handle` comes from GPUI's `AppKitWindowHandle::ns_view` on the main thread
+        // and stays valid for the lifetime of the GPUI window.
+        let view = unsafe { &*ptr };
+        view.window()
     }
 
-    pub fn scale_factor_for_point(_point: PixelPoint) -> Option<f32> {
-        None
+    fn point_in_rect(point: NSPoint, rect: NSRect) -> bool {
+        point.x >= rect.origin.x
+            && point.x < rect.origin.x + rect.size.width
+            && point.y >= rect.origin.y
+            && point.y < rect.origin.y + rect.size.height
     }
 
-    pub fn window_border_offset(_handle: NativeWindowHandle) -> (i32, i32) {
-        (0, 0)
+    pub fn configure_app_for_tray() {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let app = NSApplication::sharedApplication(mtm);
+        let _ = app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    }
+
+    pub fn configure_popup_window(handle: NativeWindowHandle) {
+        let Some(window) = ns_window_from_handle(handle) else {
+            return;
+        };
+        // GPUI creates `WindowKind::PopUp` as an `NSPanel`, which hides on deactivation by
+        // default. Disable that so pinning and native file dialogs behave reliably.
+        window.setHidesOnDeactivate(false);
+        window.setHasShadow(true);
+        window.setMovableByWindowBackground(false);
+        window.setLevel(NSFloatingWindowLevel);
+        window.setCollectionBehavior(
+            NSWindowCollectionBehavior::CanJoinAllSpaces
+                | NSWindowCollectionBehavior::FullScreenAuxiliary,
+        );
+        for button_kind in [
+            NSWindowButton::CloseButton,
+            NSWindowButton::MiniaturizeButton,
+            NSWindowButton::ZoomButton,
+        ] {
+            if let Some(button) = window.standardWindowButton(button_kind) {
+                button.setHidden(true);
+            }
+        }
     }
 
     pub fn show_popup_window(
-        _handle: NativeWindowHandle,
+        handle: NativeWindowHandle,
+        position: Option<PixelPoint>,
+        logical_size: Option<PixelSize>,
+    ) -> bool {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return false;
+        };
+        let Some(window) = ns_window_from_handle(handle) else {
+            return false;
+        };
+        if let Some(pos) = position {
+            let screens = NSScreen::screens(mtm).to_vec();
+            if let Some(primary) = screens.first() {
+                let primary_height = primary.frame().size.height;
+                let current_size = window.frame().size;
+                let width = logical_size
+                    .map(|size| f64::from(size.width))
+                    .unwrap_or(current_size.width);
+                let height = logical_size
+                    .map(|size| f64::from(size.height))
+                    .unwrap_or(current_size.height);
+                let ns_y = primary_height - (f64::from(pos.y) + height);
+                let frame = NSRect::new(
+                    NSPoint::new(f64::from(pos.x), ns_y),
+                    NSSize::new(width, height),
+                );
+                window.setFrame_display(frame, true);
+            }
+        }
+        window.setLevel(NSFloatingWindowLevel);
+        let app = NSApplication::sharedApplication(mtm);
+        #[allow(deprecated)]
+        app.activateIgnoringOtherApps(true);
+        window.makeKeyAndOrderFront(None);
+        true
+    }
+
+    pub fn show_popup_near_tray(
+        handle: NativeWindowHandle,
+        tray: TrayRect,
+        logical_width: f32,
+        logical_height: f32,
+    ) -> bool {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return false;
+        };
+        let screens = NSScreen::screens(mtm).to_vec();
+        let Some(primary) = screens.first() else {
+            return show_popup_window(handle, None, None);
+        };
+        let primary_height = primary.frame().size.height;
+
+        // `tray-icon` multiplies the status-item window's logical top-left rect by that
+        // screen's `backingScaleFactor()`. Recover the AppKit logical rect using the screen
+        // currently under the cursor (where the menu-bar icon was clicked).
+        let mouse = NSEvent::mouseLocation();
+        let active_screen = screens
+            .iter()
+            .find(|screen| point_in_rect(mouse, screen.frame()))
+            .or_else(|| {
+                ns_window_from_handle(handle)
+                    .map(|window| window.backingScaleFactor())
+                    .and_then(|window_scale| {
+                        screens.iter().find(|screen| {
+                            (screen.backingScaleFactor() - window_scale).abs() < 0.01
+                        })
+                    })
+            })
+            .unwrap_or(primary);
+        let scale = active_screen.backingScaleFactor().max(1.0);
+
+        let logical_tray = TrayRect::new(
+            tray.x / scale,
+            tray.y / scale,
+            (f64::from(tray.width) / scale).round().max(1.0) as u32,
+            (f64::from(tray.height) / scale).round().max(1.0) as u32,
+        );
+
+        let monitors: Vec<MonitorBounds> = screens
+            .iter()
+            .map(|screen| {
+                let frame = screen.frame();
+                let top_left_y = primary_height - (frame.origin.y + frame.size.height);
+                MonitorBounds {
+                    position: PixelPoint::new(
+                        frame.origin.x.round() as i32,
+                        top_left_y.round() as i32,
+                    ),
+                    size: PixelSize::new(
+                        frame.size.width.round().max(1.0) as u32,
+                        frame.size.height.round().max(1.0) as u32,
+                    ),
+                }
+            })
+            .collect();
+
+        let window_size = PixelSize::new(
+            logical_width.round().max(1.0) as u32,
+            logical_height.round().max(1.0) as u32,
+        );
+        let position = popup_position(logical_tray, &monitors, window_size, POPUP_EDGE_GAP)
+            .or_else(|| {
+                monitors.first().and_then(|monitor| {
+                    popup_position(logical_tray, &[*monitor], window_size, POPUP_EDGE_GAP)
+                })
+            });
+
+        show_popup_window(handle, position, Some(window_size))
+    }
+
+    pub fn hide_popup_window(handle: NativeWindowHandle) -> bool {
+        let Some(window) = ns_window_from_handle(handle) else {
+            return false;
+        };
+        window.orderOut(None);
+        true
+    }
+
+    pub fn set_window_topmost(handle: NativeWindowHandle, topmost: bool) {
+        let Some(window) = ns_window_from_handle(handle) else {
+            return;
+        };
+        window.setLevel(if topmost {
+            NSFloatingWindowLevel
+        } else {
+            NSNormalWindowLevel
+        });
+    }
+
+    pub fn set_window_appearance(handle: NativeWindowHandle, appearance: NativeAppearance) {
+        let Some(window) = ns_window_from_handle(handle) else {
+            return;
+        };
+        let target = match appearance {
+            NativeAppearance::System { .. } => None,
+            NativeAppearance::Light => {
+                // SAFETY: AppKit static string constant.
+                NSAppearance::appearanceNamed(unsafe { NSAppearanceNameAqua })
+            }
+            NativeAppearance::Dark => {
+                // SAFETY: AppKit static string constant.
+                NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua })
+            }
+        };
+        window.setAppearance(target.as_deref());
+    }
+
+    pub fn focus_window(handle: NativeWindowHandle) {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let Some(window) = ns_window_from_handle(handle) else {
+            return;
+        };
+        let app = NSApplication::sharedApplication(mtm);
+        #[allow(deprecated)]
+        app.activateIgnoringOtherApps(true);
+        window.makeKeyAndOrderFront(None);
+    }
+
+    pub fn is_window_foreground(handle: NativeWindowHandle) -> bool {
+        ns_window_from_handle(handle).is_some_and(|window| window.isKeyWindow())
+    }
+
+    pub fn start_window_drag(handle: NativeWindowHandle) {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let Some(window) = ns_window_from_handle(handle) else {
+            return;
+        };
+        let app = NSApplication::sharedApplication(mtm);
+        if let Some(event) = app.currentEvent() {
+            window.performWindowDragWithEvent(&event);
+        }
+    }
+
+    pub fn primary_mouse_button_down() -> bool {
+        (NSEvent::pressedMouseButtons() & 1) != 0
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod imp {
+    use x11rb::{
+        connection::Connection as _,
+        protocol::xproto::{
+            Atom, AtomEnum, ClientMessageEvent, ConnectionExt as _, EventMask, Window as XWindow,
+        },
+        rust_connection::RustConnection,
+    };
+
+    use super::{NativeAppearance, NativeWindowHandle, PixelPoint, PixelSize, TrayRect};
+
+    fn is_x11_session() -> bool {
+        let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+        let has_display = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+        !has_wayland && has_display
+    }
+
+    fn connect_x11() -> Option<(RustConnection, XWindow)> {
+        if !is_x11_session() {
+            return None;
+        }
+        let (conn, screen_num) = x11rb::connect(None).ok()?;
+        let root = conn.setup().roots.get(screen_num)?.root;
+        Some((conn, root))
+    }
+
+    fn intern_atom(conn: &RustConnection, name: &[u8]) -> Option<Atom> {
+        conn.intern_atom(false, name)
+            .ok()?
+            .reply()
+            .ok()
+            .map(|r| r.atom)
+    }
+
+    fn window_matches_pid(conn: &RustConnection, win: XWindow, pid_atom: Atom, pid: u32) -> bool {
+        let Ok(cookie) = conn.get_property(false, win, pid_atom, AtomEnum::CARDINAL, 0, 1) else {
+            return false;
+        };
+        let Ok(reply) = cookie.reply() else {
+            return false;
+        };
+        reply.value32().and_then(|mut iter| iter.next()) == Some(pid)
+    }
+
+    fn window_has_forma_class(conn: &RustConnection, win: XWindow) -> bool {
+        let Ok(cookie) = conn.get_property(false, win, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 64)
+        else {
+            return false;
+        };
+        let Ok(reply) = cookie.reply() else {
+            return false;
+        };
+        let bytes: Vec<u8> = reply.value8().map(Iterator::collect).unwrap_or_default();
+        let lower = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
+        lower.contains("forma")
+    }
+
+    pub fn find_x11_window() -> Option<NativeWindowHandle> {
+        let (conn, root) = connect_x11()?;
+        let pid_atom = intern_atom(&conn, b"_NET_WM_PID")?;
+        let pid = std::process::id();
+
+        let mut candidates = Vec::new();
+        if let Some(client_list_atom) = intern_atom(&conn, b"_NET_CLIENT_LIST")
+            && let Ok(cookie) =
+                conn.get_property(false, root, client_list_atom, AtomEnum::WINDOW, 0, 1024)
+            && let Ok(reply) = cookie.reply()
+            && let Some(iter) = reply.value32()
+        {
+            candidates.extend(iter);
+        }
+        if let Ok(cookie) = conn.query_tree(root)
+            && let Ok(reply) = cookie.reply()
+        {
+            candidates.extend(reply.children);
+        }
+
+        let mut first_pid_match = None;
+        for win in candidates {
+            if window_matches_pid(&conn, win, pid_atom, pid) {
+                if window_has_forma_class(&conn, win) {
+                    return Some(NativeWindowHandle(win as isize));
+                }
+                first_pid_match.get_or_insert(win);
+            }
+        }
+        first_pid_match.map(|win| NativeWindowHandle(win as isize))
+    }
+
+    fn send_net_active_window(conn: &RustConnection, root: XWindow, xwin: XWindow) -> bool {
+        let Some(active_atom) = intern_atom(conn, b"_NET_ACTIVE_WINDOW") else {
+            return false;
+        };
+        let event = ClientMessageEvent::new(32, xwin, active_atom, [1, 0, 0, 0, 0]);
+        let mask = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY;
+        conn.send_event(false, root, mask, event).is_ok()
+    }
+
+    pub fn configure_app_for_tray() {}
+
+    pub fn configure_popup_window(_handle: NativeWindowHandle) {}
+
+    pub fn show_popup_window(
+        handle: NativeWindowHandle,
         _position: Option<PixelPoint>,
         _physical_outer_size: Option<PixelSize>,
-    ) {
+    ) -> bool {
+        let Some((conn, root)) = connect_x11() else {
+            return false;
+        };
+        let xwin = handle.0 as XWindow;
+        if conn.map_window(xwin).is_err() {
+            return false;
+        }
+        let _ = send_net_active_window(&conn, root, xwin);
+        let _ = conn.flush();
+        true
     }
 
-    pub fn hide_popup_window(_handle: NativeWindowHandle) {}
-
-    pub fn set_window_topmost(_handle: NativeWindowHandle, _topmost: bool) {}
-
-    pub fn set_window_dark_mode(_handle: NativeWindowHandle, _is_dark: bool) {}
-
-    pub fn focus_window(_handle: NativeWindowHandle) {}
-
-    pub fn is_window_foreground(_handle: NativeWindowHandle) -> bool {
-        false
+    pub fn show_popup_near_tray(
+        handle: NativeWindowHandle,
+        _tray: TrayRect,
+        _logical_width: f32,
+        _logical_height: f32,
+    ) -> bool {
+        show_popup_window(handle, None, None)
     }
 
-    pub fn enumerate_monitors() -> Vec<MonitorBounds> {
-        Vec::new()
+    pub fn hide_popup_window(handle: NativeWindowHandle) -> bool {
+        let Some((conn, _root)) = connect_x11() else {
+            return false;
+        };
+        let xwin = handle.0 as XWindow;
+        if conn.unmap_window(xwin).is_err() {
+            return false;
+        }
+        let _ = conn.flush();
+        true
     }
 
-    pub fn primary_monitor() -> Option<MonitorBounds> {
-        None
+    pub fn set_window_topmost(handle: NativeWindowHandle, topmost: bool) {
+        let Some((conn, root)) = connect_x11() else {
+            return;
+        };
+        let Some(state_atom) = intern_atom(&conn, b"_NET_WM_STATE") else {
+            return;
+        };
+        let Some(above_atom) = intern_atom(&conn, b"_NET_WM_STATE_ABOVE") else {
+            return;
+        };
+        let xwin = handle.0 as XWindow;
+        let action = if topmost { 1_u32 } else { 0_u32 };
+        let event = ClientMessageEvent::new(32, xwin, state_atom, [action, above_atom, 0, 1, 0]);
+        let mask = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY;
+        let _ = conn.send_event(false, root, mask, event);
+        let _ = conn.flush();
+    }
+
+    pub fn set_window_appearance(_handle: NativeWindowHandle, _appearance: NativeAppearance) {}
+
+    pub fn focus_window(handle: NativeWindowHandle) {
+        let Some((conn, root)) = connect_x11() else {
+            return;
+        };
+        let xwin = handle.0 as XWindow;
+        let _ = send_net_active_window(&conn, root, xwin);
+        let _ = conn.flush();
+    }
+
+    pub fn is_window_foreground(handle: NativeWindowHandle) -> bool {
+        let Some((conn, root)) = connect_x11() else {
+            return false;
+        };
+        let Some(active_atom) = intern_atom(&conn, b"_NET_ACTIVE_WINDOW") else {
+            return false;
+        };
+        let Ok(cookie) = conn.get_property(false, root, active_atom, AtomEnum::WINDOW, 0, 1) else {
+            return false;
+        };
+        let Ok(reply) = cookie.reply() else {
+            return false;
+        };
+        reply.value32().and_then(|mut iter| iter.next()) == Some(handle.0 as XWindow)
     }
 
     pub fn primary_mouse_button_down() -> bool {
@@ -530,66 +1140,80 @@ mod imp {
     }
 }
 
-/// Apply Win32 popup styles (`WS_EX_TOOLWINDOW`, `HWND_TOPMOST`, Win11 rounded corners).
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+mod imp {
+    use super::{NativeAppearance, NativeWindowHandle, PixelPoint, PixelSize, TrayRect};
+
+    pub fn configure_app_for_tray() {}
+
+    pub fn configure_popup_window(_handle: NativeWindowHandle) {}
+
+    pub fn show_popup_window(
+        _handle: NativeWindowHandle,
+        _position: Option<PixelPoint>,
+        _physical_outer_size: Option<PixelSize>,
+    ) -> bool {
+        false
+    }
+
+    pub fn show_popup_near_tray(
+        _handle: NativeWindowHandle,
+        _tray: TrayRect,
+        _logical_width: f32,
+        _logical_height: f32,
+    ) -> bool {
+        false
+    }
+
+    pub fn hide_popup_window(_handle: NativeWindowHandle) -> bool {
+        false
+    }
+
+    pub fn set_window_topmost(_handle: NativeWindowHandle, _topmost: bool) {}
+
+    pub fn set_window_appearance(_handle: NativeWindowHandle, _appearance: NativeAppearance) {}
+
+    pub fn focus_window(_handle: NativeWindowHandle) {}
+
+    pub fn is_window_foreground(_handle: NativeWindowHandle) -> bool {
+        false
+    }
+
+    pub fn primary_mouse_button_down() -> bool {
+        false
+    }
+}
+
+/// Apply native popup window styles (Win32 `WS_EX_TOOLWINDOW`/`DWMWCP_ROUND`, macOS `NSPanel`).
 pub fn configure_popup_window(handle: NativeWindowHandle) {
     imp::configure_popup_window(handle);
 }
 
-/// Query the window's current DPI scale factor (`1.0` at 96 DPI).
-pub fn window_scale_factor(handle: NativeWindowHandle) -> f32 {
-    imp::window_scale_factor(handle)
-}
-
-/// Query all connected monitors in physical desktop coordinates.
-pub fn enumerate_monitors() -> Vec<MonitorBounds> {
-    imp::enumerate_monitors()
-}
-
-/// Query the primary monitor in physical desktop coordinates.
-pub fn primary_monitor() -> Option<MonitorBounds> {
-    imp::primary_monitor()
-}
-
-/// Show, reposition (if provided), size (if provided), raise topmost, and focus the popup window.
+/// Show, raise, and focus the popup window. Returns `false` if the caller should fall back
+/// to GPUI's `window.activate_window()` (e.g. Linux Wayland).
 pub fn show_popup_window(
     handle: NativeWindowHandle,
     position: Option<PixelPoint>,
     physical_outer_size: Option<PixelSize>,
-) {
-    imp::show_popup_window(handle, position, physical_outer_size);
+) -> bool {
+    imp::show_popup_window(handle, position, physical_outer_size)
 }
 
 /// Position and show the popup window anchored near a tray icon rect, automatically
-/// accounting for the target monitor's DPI scale factor and any non-client border offset.
+/// accounting for monitor DPI and coordinate spaces.
 pub fn show_popup_near_tray(
     handle: NativeWindowHandle,
-    tray: Rect,
+    tray: TrayRect,
     logical_width: f32,
     logical_height: f32,
-) {
-    let tray_center = PixelPoint::new(
-        tray.position.x.round() as i32 + (tray.size.width / 2) as i32,
-        tray.position.y.round() as i32 + (tray.size.height / 2) as i32,
-    );
-    let scale =
-        imp::scale_factor_for_point(tray_center).unwrap_or_else(|| window_scale_factor(handle));
-    let (border_w, border_h) = imp::window_border_offset(handle);
-    let outer_size = PixelSize::new(
-        ((logical_width * scale).round().max(1.0) as i32 + border_w).max(1) as u32,
-        ((logical_height * scale).round().max(1.0) as i32 + border_h).max(1) as u32,
-    );
-
-    let monitors = enumerate_monitors();
-    let position = popup_position(tray, &monitors, outer_size, POPUP_EDGE_GAP).or_else(|| {
-        primary_monitor()
-            .and_then(|monitor| popup_position(tray, &[monitor], outer_size, POPUP_EDGE_GAP))
-    });
-    show_popup_window(handle, position, Some(outer_size));
+) -> bool {
+    imp::show_popup_near_tray(handle, tray, logical_width, logical_height)
 }
 
-/// Hide the popup window without destroying it.
-pub fn hide_popup_window(handle: NativeWindowHandle) {
-    imp::hide_popup_window(handle);
+/// Hide the popup window without destroying it. Returns `false` if the caller should fall
+/// back to GPUI's `window.minimize_window()` (e.g. Linux Wayland).
+pub fn hide_popup_window(handle: NativeWindowHandle) -> bool {
+    imp::hide_popup_window(handle)
 }
 
 /// Toggle whether the popup window stays pinned above all non-topmost windows.
@@ -597,10 +1221,9 @@ pub fn set_window_topmost(handle: NativeWindowHandle, topmost: bool) {
     imp::set_window_topmost(handle, topmost);
 }
 
-/// Sync Windows 11 DWM immersive dark mode so rounded window shadows and frames
-/// match the active Light or Dark theme.
-pub fn set_window_dark_mode(handle: NativeWindowHandle, is_dark: bool) {
-    imp::set_window_dark_mode(handle, is_dark);
+/// Sync native window chrome appearance (Win11 DWM immersive dark mode, macOS `NSAppearance`).
+pub fn set_window_appearance(handle: NativeWindowHandle, appearance: NativeAppearance) {
+    imp::set_window_appearance(handle, appearance);
 }
 
 /// Re-focus the popup window (e.g. after returning from a native `rfd` file dialog).
@@ -611,6 +1234,13 @@ pub fn focus_window(handle: NativeWindowHandle) {
 /// Returns true if the given popup window is currently the active OS foreground window.
 pub fn is_window_foreground(handle: NativeWindowHandle) -> bool {
     imp::is_window_foreground(handle)
+}
+
+/// Initiate a native OS window drag on macOS (`performWindowDragWithEvent:`), where
+/// GPUI's `WindowControlArea::Drag` is not handled natively.
+#[cfg(target_os = "macos")]
+pub fn start_window_drag(handle: NativeWindowHandle) {
+    imp::start_window_drag(handle);
 }
 
 /// Returns true while the primary (left) mouse button is currently pressed.
@@ -629,11 +1259,8 @@ mod tests {
         }
     }
 
-    fn tray(position: (f64, f64), size: (u32, u32)) -> Rect {
-        Rect {
-            position: tray_icon::dpi::PhysicalPosition::new(position.0, position.1),
-            size: tray_icon::dpi::PhysicalSize::new(size.0, size.1),
-        }
+    fn tray(position: (f64, f64), size: (u32, u32)) -> TrayRect {
+        TrayRect::new(position.0, position.1, size.0, size.1)
     }
 
     #[test]

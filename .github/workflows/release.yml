@@ -1,79 +1,373 @@
 name: release
 
-# Manual release: run from the Actions tab ("Run workflow"). The version is
-# read from Cargo.toml and used as the release tag, so no manual tagging is
-# needed. The draft release must be published from the Releases page.
+# One-click multi-platform release: run from the Actions tab ("Run workflow").
+# Builds, tests, and packages Forma for Windows x64, macOS Apple Silicon, and
+# Linux x64, then attaches all archives and SHA-256 checksums to a single
+# GitHub Release tagged v<Cargo.toml version>.
+#
+# Prebuilt FFmpeg static bundles are automatically reused from the matching
+# `ffmpeg-libs-<ver>` GitHub Release when available, with automatic on-the-fly
+# source build fallback if a platform's prebuilt bundle has not been published yet.
 on:
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      draft:
+        description: "Create as a draft release (uncheck to publish immediately)"
+        required: false
+        default: true
+        type: boolean
+      rebuild_ffmpeg_libs:
+        description: "Force rebuilding FFmpeg static libraries from source instead of reusing prebuilt bundles"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
 
 jobs:
-  release:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
+  build:
+    name: Build & Package (${{ matrix.platform_label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            platform_label: windows-x86_64
+            archive_ext: zip
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            platform_label: macos-aarch64
+            archive_ext: dmg
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+            platform_label: linux-x86_64
+            archive_ext: tar.gz
 
-      - name: Read toolchain from rust-toolchain.toml
-        id: toolchain
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Read build metadata
+        id: meta
         shell: bash
         run: |
-          channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
-          if [ -z "$channel" ]; then
-            echo "no channel found in rust-toolchain.toml" >&2
+          set -euo pipefail
+          channel="$(sed -nE 's/^channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml | head -n 1)"
+          version="$(sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' Cargo.toml | head -n 1)"
+          ffmpeg_version="$(bash scripts/build-ffmpeg-libs.sh --print-version)"
+          if [[ -z "$channel" || -z "$version" || -z "$ffmpeg_version" ]]; then
+            echo "Failed to resolve channel/version/ffmpeg_version metadata" >&2
             exit 1
           fi
-          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+          echo "channel=${channel}" >> "$GITHUB_OUTPUT"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "ffmpeg_version=${ffmpeg_version}" >> "$GITHUB_OUTPUT"
+          echo "FORMA_VERSION=${version}" >> "$GITHUB_ENV"
+          echo "Rust toolchain: ${channel} | Forma: v${version} | FFmpeg: ${ffmpeg_version}"
 
-      - uses: dtolnay/rust-toolchain@v1
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@v1
         with:
-          toolchain: ${{ steps.toolchain.outputs.channel }}
-      - uses: Swatinem/rust-cache@v2
+          toolchain: ${{ steps.meta.outputs.channel }}
+          targets: ${{ matrix.target }}
 
-      - name: Read version from Cargo.toml
-        shell: pwsh
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      # -----------------------------------------------------------------------
+      # Linux native GUI/system build dependencies (GPUI X11 + Wayland + Vulkan + fontconfig)
+      # -----------------------------------------------------------------------
+      - name: Install Linux GUI build dependencies
+        if: runner.os == 'Linux'
+        shell: bash
         run: |
-          $version = (Select-String -LiteralPath 'Cargo.toml' -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
-          "FORMA_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            pkg-config \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxcb-xkb-dev \
+            libx11-xcb-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            libexpat1-dev \
+            libvulkan-dev \
+            libssl-dev
 
-      - name: Fetch pinned FFmpeg 7.1.5 static library bundle
+      # -----------------------------------------------------------------------
+      # Fetch prebuilt FFmpeg static bundle (or mark for on-the-fly fallback build)
+      # -----------------------------------------------------------------------
+      - name: Fetch prebuilt FFmpeg static bundle (Windows)
+        id: ffmpeg_fetch_win
+        if: runner.os == 'Windows'
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          ./scripts/fetch-ffmpeg-libs.ps1 `
-            -Version '7.1.5' `
-            -Tag 'ffmpeg-libs-7.1.5' `
-            -Repository "${{ github.repository }}" `
-            -Target 'x86_64-pc-windows-msvc' `
-            -Sha256 'f1c5e65d59560cfdec4e1f2e6bbb505a36a0e05ac05e819b6f99d6fe3c76c776'
+          $needBuild = $false
+          if ('${{ inputs.rebuild_ffmpeg_libs }}' -eq 'true') {
+            Write-Host "rebuild_ffmpeg_libs=true; skipping prebuilt download."
+            $needBuild = $true
+          } else {
+            $ffVer = '${{ steps.meta.outputs.ffmpeg_version }}'
+            try {
+              ./scripts/fetch-ffmpeg-libs.ps1 `
+                -Version $ffVer `
+                -Tag "ffmpeg-libs-$ffVer" `
+                -Repository "${{ github.repository }}" `
+                -Target '${{ matrix.target }}'
+            } catch {
+              Write-Warning "Prebuilt FFmpeg bundle unavailable ($($_.Exception.Message)); falling back to building from source."
+              $needBuild = $true
+            }
+          }
+          "need_build=$($needBuild.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
-      - name: Test
+      - name: Fetch prebuilt FFmpeg static bundle (Unix)
+        id: ffmpeg_fetch_unix
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          need_build="false"
+          if [[ "${{ inputs.rebuild_ffmpeg_libs }}" == "true" ]]; then
+            echo "rebuild_ffmpeg_libs=true; skipping prebuilt download."
+            need_build="true"
+          else
+            ff_ver="${{ steps.meta.outputs.ffmpeg_version }}"
+            if ! bash scripts/fetch-ffmpeg-libs.sh \
+              --version "${ff_ver}" \
+              --tag "ffmpeg-libs-${ff_ver}" \
+              --repo "${{ github.repository }}" \
+              --target "${{ matrix.target }}"; then
+              echo "::warning::Prebuilt FFmpeg bundle unavailable for ${{ matrix.target }}; falling back to building from source."
+              need_build="true"
+            fi
+          fi
+          echo "need_build=${need_build}" >> "$GITHUB_OUTPUT"
+
+      # -----------------------------------------------------------------------
+      # Automatic fallback: build FFmpeg static libs from source if prebuilt missing
+      # -----------------------------------------------------------------------
+      - name: Cache FFmpeg upstream source tarballs (fallback build)
+        if: steps.ffmpeg_fetch_win.outputs.need_build == 'true' || steps.ffmpeg_fetch_unix.outputs.need_build == 'true'
+        uses: actions/cache@v4
+        with:
+          path: .work/ffmpeg-sources
+          key: ffmpeg-sources-${{ hashFiles('scripts/build-ffmpeg-libs.sh') }}
+          restore-keys: |
+            ffmpeg-sources-
+
+      - name: Set up MSVC x64 Developer Shell (fallback build)
+        if: runner.os == 'Windows' && steps.ffmpeg_fetch_win.outputs.need_build == 'true'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Set up MSBuild (fallback build)
+        if: runner.os == 'Windows' && steps.ffmpeg_fetch_win.outputs.need_build == 'true'
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Install Windows FFmpeg build tools (fallback build)
+        if: runner.os == 'Windows' && steps.ffmpeg_fetch_win.outputs.need_build == 'true'
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $nasmVersion = '2.16.03'
+          $nasmZip = Join-Path $env:RUNNER_TEMP "nasm-$nasmVersion-win64.zip"
+          $nasmRoot = Join-Path $env:RUNNER_TEMP "nasm-$nasmVersion"
+          $nasmDir = $null
+          try {
+            Invoke-WebRequest -Uri "https://www.nasm.us/pub/nasm/releasebuilds/$nasmVersion/win64/nasm-$nasmVersion-win64.zip" -OutFile $nasmZip -UseBasicParsing -ErrorAction Stop
+            Expand-Archive -Path $nasmZip -DestinationPath $nasmRoot -Force
+            $nasmExe = Get-ChildItem -Path $nasmRoot -Filter 'nasm.exe' -Recurse | Select-Object -First 1
+            if ($nasmExe) { $nasmDir = $nasmExe.DirectoryName }
+          } catch {
+            choco install nasm --no-progress --yes
+            if (Test-Path 'C:\Program Files\NASM') { $nasmDir = 'C:\Program Files\NASM' }
+          }
+          if ($nasmDir) { $nasmDir | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8 }
+          python -m pip install --upgrade pip meson ninja
+          $pyScripts = python -c "import sysconfig; print(sysconfig.get_path('scripts'))"
+          if ($pyScripts -and (Test-Path $pyScripts)) { $pyScripts | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8 }
+
+      - name: Set up MSYS2 (fallback build)
+        if: runner.os == 'Windows' && steps.ffmpeg_fetch_win.outputs.need_build == 'true'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MSYS
+          update: true
+          path-type: inherit
+          install: make diffutils tar xz gzip bzip2 patch perl pkgconf curl git
+
+      - name: Build FFmpeg static bundle from source (Windows fallback)
+        if: runner.os == 'Windows' && steps.ffmpeg_fetch_win.outputs.need_build == 'true'
+        shell: msys2 {0}
+        run: |
+          bash scripts/build-ffmpeg-libs.sh \
+            --target "${{ matrix.target }}" \
+            --output ".cache/ffmpeg-libs/${{ matrix.target }}" \
+            --work-dir ".work/ffmpeg-build/${{ matrix.target }}" \
+            --cache-dir ".work/ffmpeg-sources"
+
+      - name: Install macOS FFmpeg build tools (fallback build)
+        if: runner.os == 'macOS' && steps.ffmpeg_fetch_unix.outputs.need_build == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          pkgs=(cmake ninja meson pkg-config)
+          if [[ "${{ matrix.target }}" == x86_64-* ]]; then
+            pkgs+=(nasm)
+          fi
+          brew install "${pkgs[@]}"
+
+      - name: Install Linux FFmpeg build tools (fallback build)
+        if: runner.os == 'Linux' && steps.ffmpeg_fetch_unix.outputs.need_build == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build meson nasm curl tar xz-utils git
+
+      - name: Build FFmpeg static bundle from source (Unix fallback)
+        if: runner.os != 'Windows' && steps.ffmpeg_fetch_unix.outputs.need_build == 'true'
+        shell: bash
+        run: |
+          bash scripts/build-ffmpeg-libs.sh \
+            --target "${{ matrix.target }}" \
+            --output ".cache/ffmpeg-libs/${{ matrix.target }}" \
+            --work-dir ".work/ffmpeg-build/${{ matrix.target }}" \
+            --cache-dir ".work/ffmpeg-sources"
+
+      # -----------------------------------------------------------------------
+      # Unit & FFmpeg FFI tests on all 3 platforms
+      # -----------------------------------------------------------------------
+      - name: Run tests (Windows)
+        if: runner.os == 'Windows'
         shell: pwsh
         env:
-          FORMA_FFMPEG_LIB_DIR: .cache\ffmpeg-libs\x86_64-pc-windows-msvc
-        run: cargo test --bin forma
+          FORMA_FFMPEG_LIB_DIR: .cache\ffmpeg-libs\${{ matrix.target }}
+        run: cargo test --bin forma --target ${{ matrix.target }}
 
-      - name: Package portable zip and checksum
+      - name: Run tests (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          FORMA_FFMPEG_LIB_DIR: .cache/ffmpeg-libs/${{ matrix.target }}
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: cargo test --bin forma --target "${{ matrix.target }}"
+
+      # -----------------------------------------------------------------------
+      # Build release binary & package platform artifact + SHA-256
+      # -----------------------------------------------------------------------
+      - name: Package Windows portable zip
+        if: runner.os == 'Windows'
         shell: pwsh
-        run: ./scripts/package-windows.ps1 -FfmpegLibDir '.cache\ffmpeg-libs\x86_64-pc-windows-msvc'
+        run: ./scripts/package-windows.ps1 -FfmpegLibDir '.cache\ffmpeg-libs\${{ matrix.target }}'
 
-      - name: Publish draft release
+      - name: Package macOS app bundle and DMG
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          bash scripts/package-macos.sh \
+            --target "${{ matrix.target }}" \
+            --ffmpeg-lib-dir ".cache/ffmpeg-libs/${{ matrix.target }}" \
+            --deployment-target "11.0"
+
+      - name: Package Linux portable tar.gz
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          bash scripts/package-linux.sh \
+            --target "${{ matrix.target }}" \
+            --ffmpeg-lib-dir ".cache/ffmpeg-libs/${{ matrix.target }}"
+
+      - name: Upload release package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Forma-${{ matrix.platform_label }}-v${{ steps.meta.outputs.version }}
+          path: |
+            dist/Forma-${{ matrix.platform_label }}-v${{ steps.meta.outputs.version }}.${{ matrix.archive_ext }}
+            dist/Forma-${{ matrix.platform_label }}-v${{ steps.meta.outputs.version }}.${{ matrix.archive_ext }}.sha256
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release metadata
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' Cargo.toml | head -n 1)"
+          ffmpeg_version="$(bash scripts/build-ffmpeg-libs.sh --print-version)"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "ffmpeg_version=${ffmpeg_version}" >> "$GITHUB_OUTPUT"
+
+      - name: Download all platform packages
+        uses: actions/download-artifact@v4
+        with:
+          path: release-files
+          pattern: Forma-*
+          merge-multiple: true
+
+      - name: Verify release payload
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls -lh release-files/
+          for f in \
+            "Forma-windows-x86_64-v${{ steps.meta.outputs.version }}.zip" \
+            "Forma-windows-x86_64-v${{ steps.meta.outputs.version }}.zip.sha256" \
+            "Forma-macos-aarch64-v${{ steps.meta.outputs.version }}.dmg" \
+            "Forma-macos-aarch64-v${{ steps.meta.outputs.version }}.dmg.sha256" \
+            "Forma-linux-x86_64-v${{ steps.meta.outputs.version }}.tar.gz" \
+            "Forma-linux-x86_64-v${{ steps.meta.outputs.version }}.tar.gz.sha256"; do
+            if [[ ! -s "release-files/${f}" ]]; then
+              echo "Missing expected release asset: ${f}" >&2
+              exit 1
+            fi
+          done
+
+      - name: Publish multi-platform GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v${{ env.FORMA_VERSION }}
-          name: v${{ env.FORMA_VERSION }}
-          draft: true
+          tag_name: v${{ steps.meta.outputs.version }}
+          target_commitish: ${{ github.sha }}
+          name: v${{ steps.meta.outputs.version }}
+          draft: ${{ inputs.draft }}
+          fail_on_unmatched_files: true
           body: |
-            Portable Windows build of Forma v${{ env.FORMA_VERSION }}.
+            Cross-platform builds of Forma v${{ steps.meta.outputs.version }} with statically linked FFmpeg ${{ steps.meta.outputs.ffmpeg_version }} LTS.
 
-            - Windows 10/11 x64
-            - Single statically-linked `Forma.exe`, no installation required
-            - Trimmed FFmpeg 7.1.5 LTS libraries are statically linked directly into `Forma.exe`
-              (no runtime extraction to `%LOCALAPPDATA%` and no external `ffmpeg.exe` process)
-            - Combined binary is distributed under GPLv2+ (includes `libx264` and GPL FFmpeg
-              components); full license texts are bundled under `licenses/`
+            ### Downloads
+            - **Windows x64**: `Forma-windows-x86_64-v${{ steps.meta.outputs.version }}.zip` — portable single-binary `Forma.exe`, no installation required.
+            - **macOS (Apple Silicon)**: `Forma-macos-aarch64-v${{ steps.meta.outputs.version }}.dmg` — drag `Forma.app` to `Applications`. Because the bundle is ad-hoc signed (no Apple Developer ID), run `xattr -cr /Applications/Forma.app` if macOS Gatekeeper blocks the first launch.
+            - **Linux x64**: `Forma-linux-x86_64-v${{ steps.meta.outputs.version }}.tar.gz` — portable `forma` binary (X11 & Wayland) with `forma.desktop` and `./install.sh` helper (built on Ubuntu 24.04).
+
+            ### Notes
+            - Trimmed FFmpeg ${{ steps.meta.outputs.ffmpeg_version }} LTS libraries are statically linked directly into each binary (no external `ffmpeg` executable required).
+            - Combined binaries are distributed under GPLv2+ (includes `libx264` and GPL FFmpeg components); complete license texts are bundled under `licenses/`.
+            - Verify archive integrity with the matching `.sha256` checksum files.
           files: |
-            dist/Forma-windows-x86_64-v${{ env.FORMA_VERSION }}.zip
-            dist/Forma-windows-x86_64-v${{ env.FORMA_VERSION }}.zip.sha256
+            release-files/Forma-*

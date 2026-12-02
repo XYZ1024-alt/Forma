@@ -130,6 +130,12 @@ fn main() {
 }
 
 fn resolve_ffmpeg_lib_dir(manifest_dir: &Path, target: &str) -> PathBuf {
+    let fetch_hint = if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        "./scripts/fetch-ffmpeg-libs.ps1"
+    } else {
+        "./scripts/fetch-ffmpeg-libs.sh"
+    };
+
     if let Some(configured) = env::var_os("FORMA_FFMPEG_LIB_DIR")
         && !configured.is_empty()
     {
@@ -142,7 +148,7 @@ fn resolve_ffmpeg_lib_dir(manifest_dir: &Path, target: &str) -> PathBuf {
         }
         fail(format!(
             "FORMA_FFMPEG_LIB_DIR is set, but the directory does not exist: {}\n\
-             Hint: fetch the prebuilt bundle with `./scripts/fetch-ffmpeg-libs.ps1` or point FORMA_FFMPEG_LIB_DIR to a valid bundle directory.",
+             Hint: fetch the prebuilt bundle with `{fetch_hint}` or point FORMA_FFMPEG_LIB_DIR to a valid bundle directory.",
             path.display()
         ));
     }
@@ -159,7 +165,7 @@ fn resolve_ffmpeg_lib_dir(manifest_dir: &Path, target: &str) -> PathBuf {
            2. Default local cache: {}\n\
          \n\
          To fetch the prebuilt bundle automatically, run:\n\
-           ./scripts/fetch-ffmpeg-libs.ps1\n\
+           {fetch_hint}\n\
          Or set FORMA_FFMPEG_LIB_DIR to an existing bundle containing include/, lib/, and manifest.json.",
         default_cache.display()
     ));
@@ -511,6 +517,7 @@ impl<'a> JsonParser<'a> {
 
 /// Embeds the Windows application icon, DPI/ComCtl manifest, and file-version
 /// metadata so Explorer displays the Forma icon and reports the Cargo.toml version.
+#[cfg(windows)]
 fn write_version_resource() {
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
@@ -596,3 +603,6 @@ END
         .manifest_optional()
         .expect("failed to compile the Windows version resource");
 }
+
+#[cfg(not(windows))]
+fn write_version_resource() {}
